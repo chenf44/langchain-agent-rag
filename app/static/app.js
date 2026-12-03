@@ -1,5 +1,6 @@
-/* 知屿 · Vanilla, same-origin, no rendered model HTML. The only credential the page can
-   hold is a visitor's own provider key, kept in memory unless they tick 「记住」. The
+/* 知屿 · Vanilla, same-origin, no rendered model HTML. The only credentials the page can
+   hold are a visitor's own provider keys (one for answers, one for embeddings), each kept
+   in memory unless they tick 「记住」. The
    in-browser model runtime is a same-origin module, imported only when it is chosen. */
 (() => {
   'use strict';
@@ -26,6 +27,10 @@
     // 'visitor' (own API key) or '' (none).
     answerModel: '', answerModelTouched: false,
     visitor: { provider: 'openai', apiKey: '', model: '', remember: false },
+    // Which embedder Vector/Hybrid retrieval uses: 'none', 'server', or
+    // 'visitor:<provider>:<model>' (an allowlisted model paid with the visitor's own key).
+    embeddingModel: 'none', embeddingModelTouched: false,
+    embedding: { provider: 'openai', apiKey: '', remember: false },
     // phase: idle → loading → ready, or unsupported / failed. `support` is the WebGPU probe.
     browser: { phase: 'idle', support: null, progress: 0, detail: '', error: '', engine: null, modelId: '', attempt: 0 },
   };
@@ -515,6 +520,205 @@
     byId('visitor-api-key').focus();
   }
 
+  // ---- Vector model: none, the server's, or an allowlisted model with the visitor's key ----
+  // A separately typed embedding key has its own storage entry, removed when the box is
+  // unticked, on sign-out, or when the server no longer offers the feature.
+  const EMBEDDING_KEY_STORAGE = 'zhiyu.visitor-embedding-key';
+  const noEmbedding = { value: 'none', kind: 'none', label: '不使用向量 · 仅 BM25 关键词检索' };
+
+  function embeddingProviders() {
+    const offered = state.status?.embedding_models?.visitor;
+    if (!offered || offered.enabled !== true || !Array.isArray(offered.providers)) return [];
+    return offered.providers.filter(item => item && typeof item.name === 'string' && typeof item.label === 'string' && Array.isArray(item.models));
+  }
+  function embeddingOptions() {
+    const options = [noEmbedding];
+    const provider = text(state.status?.embedding_provider, 'none');
+    if (state.status && provider !== 'none') {
+      const model = text(state.status.embedding_models?.server?.model);
+      options.push({ value: 'server', kind: 'server', model, label: `服务器向量模型 · ${model || (provider === 'ollama' ? 'Ollama' : 'OpenAI 兼容服务')}` });
+    }
+    embeddingProviders().forEach(item => item.models.filter(model => typeof model === 'string').forEach(model => {
+      // The closed select is narrow, so the part that tells the options apart comes first.
+      options.push({ value: `visitor:${item.name}:${model}`, kind: 'visitor', provider: item, model, label: `${model} · ${item.label} · 用我的 Key` });
+    }));
+    return options;
+  }
+  function embeddingChoice() {
+    return embeddingOptions().find(option => option.value === state.embeddingModel) || noEmbedding;
+  }
+  // A key typed for answers also serves embeddings when it belongs to the same provider;
+  // a key of any other provider is never sent to an embedding endpoint.
+  function embeddingKeyReused(choice = embeddingChoice()) {
+    return choice.kind === 'visitor' && state.answerModel === 'visitor' && visitorProviders().length > 0
+      && state.visitor.provider === choice.provider.name && visitorKeyPattern.test(state.visitor.apiKey);
+  }
+  function embeddingApiKey(choice = embeddingChoice()) {
+    return embeddingKeyReused(choice) ? state.visitor.apiKey : state.embedding.apiKey;
+  }
+  // Why the selected vector model cannot be used right now; '' when it is ready.
+  function embeddingKeyProblem() {
+    const choice = embeddingChoice();
+    if (choice.kind !== 'visitor' || embeddingKeyReused(choice)) return '';
+    if (!state.embedding.apiKey) return `请先在「向量模型」中填写你的 ${choice.provider.label} API Key。`;
+    if (!visitorKeyPattern.test(state.embedding.apiKey)) return 'API Key 格式不正确：应为 8–256 个不含空格的英文字符，请重新粘贴。';
+    return '';
+  }
+  // The embedder of this session, for every text that describes vector retrieval.
+  function sessionEmbedding() {
+    const choice = embeddingChoice();
+    const unused = state.retrieval === 'bm25' ? ' · 当前检索方式为 BM25，未使用' : '';
+    if (choice.kind === 'visitor') {
+      const label = `${choice.provider.label} ${choice.model}`;
+      const ready = !embeddingKeyProblem();
+      const key = embeddingKeyReused(choice) ? '沿用回答模型的 Key' : '我的 Key';
+      return { kind: 'visitor', ready, label, source: `${label} · ${key}`, name: ready ? `${label} · ${key}${unused}` : `${label} · 密钥尚未填写完整` };
+    }
+    if (choice.kind === 'server') {
+      const label = choice.model ? `服务器向量模型 ${choice.model}` : '服务器向量模型';
+      return { kind: 'server', ready: true, label, source: label, name: `${label}${unused}` };
+    }
+    return { kind: 'none', ready: true, label: '', source: '', name: '不使用向量 · 仅 BM25 关键词检索' };
+  }
+  function approximateChars(value) {
+    const count = Math.floor(nonnegative(value));
+    return count >= 10000 ? `${(count / 10000).toFixed(count >= 100000 ? 0 : 1)} 万字` : `${pluralCount(count)} 字`;
+  }
+  function forgetEmbeddingKey() {
+    try { window.localStorage.removeItem(EMBEDDING_KEY_STORAGE); } catch { /* storage unavailable */ }
+  }
+  function persistEmbeddingKey() {
+    const embedding = state.embedding;
+    if (!embedding.remember || !embedding.apiKey) { forgetEmbeddingKey(); return; }
+    try {
+      window.localStorage.setItem(EMBEDDING_KEY_STORAGE, JSON.stringify({ provider: embedding.provider, api_key: embedding.apiKey }));
+    } catch {
+      embedding.remember = false;
+      toast('这个浏览器不允许保存，密钥只保留在本页内存中。', true);
+    }
+  }
+  function restoreEmbeddingKey() {
+    let saved;
+    try { saved = JSON.parse(window.localStorage.getItem(EMBEDDING_KEY_STORAGE) || 'null'); } catch { saved = null; }
+    if (!saved || typeof saved.provider !== 'string' || typeof saved.api_key !== 'string' || !visitorKeyPattern.test(saved.api_key)) {
+      if (saved !== null) forgetEmbeddingKey();
+      return;
+    }
+    state.embedding = { provider: saved.provider, apiKey: saved.api_key, remember: true };
+  }
+  function chooseEmbeddingModel() {
+    const values = embeddingOptions().map(option => option.value);
+    if (!embeddingProviders().some(item => item.name === state.embedding.provider)) {
+      // Feature turned off, or the saved key belongs to a provider no longer offered.
+      forgetEmbeddingKey();
+      state.embedding = { provider: embeddingProviders()[0]?.name || 'openai', apiKey: '', remember: false };
+    }
+    if (state.embeddingModelTouched && values.includes(state.embeddingModel)) return;
+    // The server's embedder when it has one, otherwise none. A model the visitor chose is
+    // only replaced when the server stops offering it, and never silently.
+    const fallback = values.includes('server') ? 'server' : 'none';
+    if (state.embeddingModelTouched && state.embeddingModel !== fallback) {
+      toast(fallback === 'server' ? '之前选择的向量模型已不可用，已改用服务器向量模型，请确认。' : '之前选择的向量模型已不可用，已改为不使用向量（仅 BM25）。', true);
+    }
+    state.embeddingModel = fallback;
+    state.embeddingModelTouched = false;
+  }
+  function setEmbeddingModel(value) {
+    const choice = embeddingOptions().find(option => option.value === value);
+    if (state.inFlight || !choice) { renderEmbeddingModel(); return; }
+    state.embeddingModel = value;
+    state.embeddingModelTouched = true;
+    // From here on the retrieval mode is the visitor's to set; a status refresh keeps it.
+    state.retrievalTouched = true;
+    if (choice.kind === 'visitor' && choice.provider.name !== state.embedding.provider) {
+      // A key belongs to one provider: never carry it over to another one.
+      state.embedding = { ...state.embedding, provider: choice.provider.name, apiKey: '' };
+      persistEmbeddingKey();
+    }
+    if (!availableRetrievals().includes(state.retrieval)) {
+      state.retrieval = 'bm25';
+      toast('没有向量模型时只能使用 BM25，检索方式已改回 BM25。');
+    }
+    hideComposerError();
+    renderRetrieval();
+    renderStatus();
+    renderMode();
+    if (choice.kind === 'visitor' && !embeddingKeyReused(choice) && !state.embedding.apiKey) byId('embedding-api-key').focus();
+  }
+  function renderEmbeddingModel() {
+    const select = byId('embedding-model');
+    const options = embeddingOptions();
+    const choice = embeddingChoice();
+    select.replaceChildren();
+    options.forEach(item => {
+      const option = node('option', '', item.label);
+      option.value = item.value;
+      select.append(option);
+    });
+    select.value = choice.value;
+    select.disabled = Boolean(state.inFlight) || !state.status;
+    const providers = embeddingProviders();
+    const help = {
+      none: providers.length || options.length > 1
+        ? '当前只用 BM25 关键词检索。选择一个向量模型后，「检索方式」里才会出现 Vector 与 Hybrid。'
+        : '此实例没有可用的向量模型，只提供 BM25 关键词检索。',
+      server: `向量由服务器配置的 Embedding 服务${choice.model ? `（${choice.model}）` : ''}生成，密钥只在服务器。`,
+      visitor: choice.kind === 'visitor' ? `已选 ${choice.provider.label} ${choice.model}：向量由你自己的 ${choice.provider.label} 账户生成，Vector 与 Hybrid 检索在所有回答模式下都可用。` : '',
+    };
+    assign('embedding-model-help', state.status ? help[choice.kind] : 'Vector 与 Hybrid 检索需要向量模型；不使用时只有 BM25 关键词检索。');
+    // Shown before any choice is made: what a visitor's key would be used for, and how much.
+    const cost = byId('embedding-cost-note');
+    cost.hidden = !providers.length;
+    if (providers.length) {
+      const names = providers.map(item => item.label).join(' / ');
+      cost.textContent = `选择带「用我的 Key」的 ${names} 模型前请了解：你的 Key 会被用来为资料库文本生成向量。资料库现有 ${pluralCount(state.status.documents)} 篇文档、${pluralCount(state.status.chunks)} 个片段，约 ${approximateChars(state.status.embedding_models?.library_chars)}；第一次向量检索时，检索范围内还没有向量的片段会全部发送给 ${names}（资料多时可能要重复发送同一问题几次才能完成），费用由你的账户承担。生成的向量缓存在本服务器，之后选择同一模型的人直接复用。`;
+    }
+    // The retrieval description names the embedder and whose key pays for it.
+    updateRetrievalDescription();
+    const form = byId('embedding-key-form');
+    form.hidden = choice.kind !== 'visitor';
+    const hint = byId('embedding-mode-hint');
+    hint.hidden = choice.kind === 'none' || state.retrieval !== 'bm25';
+    if (!hint.hidden) hint.textContent = '已选择向量模型，但「检索方式」仍是 BM25，提问时不会用到它；改为 Vector 或 Hybrid 后生效。';
+    if (form.hidden) return;
+    const label = choice.provider.label;
+    const reused = embeddingKeyReused(choice);
+    const reuse = byId('embedding-key-reuse');
+    reuse.hidden = !reused;
+    if (reused) reuse.textContent = `沿用你在「回答模型」里填写的 ${label} Key，不需要再输入。它只在 Vector / Hybrid 检索的提问中随请求发送。`;
+    byId('embedding-key-field').hidden = reused;
+    byId('embedding-remember-label').hidden = reused;
+    assign('embedding-api-key-label', `${label} API Key`);
+    // Assign only when different so typing is never interrupted by a re-render.
+    const keyInput = byId('embedding-api-key');
+    if (keyInput.value !== state.embedding.apiKey) keyInput.value = state.embedding.apiKey;
+    keyInput.placeholder = `粘贴你自己的 ${label} 密钥`;
+    byId('embedding-remember').checked = state.embedding.remember;
+    [keyInput, byId('embedding-remember')].forEach(element => { element.disabled = Boolean(state.inFlight); });
+    const others = visitorProviders().filter(item => !providers.some(offered => offered.name === item.name)).map(item => item.label);
+    assign('embedding-key-help', reused
+      ? '密钥由本服务器转交服务商官方接口；服务器不保存、不记录。'
+      : `${others.length ? `${others.join(' 和 ')} 没有 Embedding 接口，它们的 Key 不能用于向量模型；这里需要一个 ${label} Key。` : ''}密钥只随 Vector / Hybrid 检索的提问发给本服务器，由它转交 ${label} 官方接口；服务器不保存、不记录。不勾选「记住」时，密钥只留在本页内存，刷新即清除。`);
+    renderEmbeddingKeyError();
+  }
+  function renderEmbeddingKeyError(force = false) {
+    // Stay quiet while the field is still empty; complain about a malformed value at once.
+    const problem = force || state.embedding.apiKey ? embeddingKeyProblem() : '';
+    const element = byId('embedding-key-error');
+    element.textContent = problem;
+    element.hidden = !problem;
+  }
+  function embeddingFieldChanged() {
+    // Pasted keys often carry a trailing newline or space.
+    state.embedding.apiKey = byId('embedding-api-key').value.trim();
+    state.embedding.remember = byId('embedding-remember').checked;
+    persistEmbeddingKey();
+    byId('embedding-remember').checked = state.embedding.remember;
+    hideComposerError();
+    renderStatus();
+    renderMode();
+  }
+
   function currentTools() {
     const supplied = Array.isArray(state.status?.tools) ? state.status.tools.filter(tool => tool && typeof tool.name === 'string') : [];
     const tools = supplied.some(tool => tool.name === requiredTool.name) ? supplied : [requiredTool, ...supplied];
@@ -522,6 +726,10 @@
     return tools.filter(tool => !seen.has(tool.name) && seen.add(tool.name));
   }
   function availableRetrievals() {
+    // Follows the vector model chosen for this session, not only the server's configuration.
+    const embedding = embeddingChoice().kind;
+    if (embedding === 'none') return ['bm25'];
+    if (embedding === 'visitor') return ['bm25', 'vector', 'hybrid'];
     const modes = state.status?.retrieval_modes;
     return Array.isArray(modes) && modes.some(mode => Object.hasOwn(retrievalLabels, mode))
       ? Array.from(new Set(modes.filter(mode => Object.hasOwn(retrievalLabels, mode)))) : ['bm25'];
@@ -644,10 +852,11 @@
     // Never show one person's conversation to the next person who signs in on this browser.
     if (state.user && state.user.id !== user.id) {
       forgetVisitorKey();
+      forgetEmbeddingKey();
       window.location.reload();
       return;
     }
-    if (!state.user) restoreVisitorKey();
+    if (!state.user) { restoreVisitorKey(); restoreEmbeddingKey(); }
     state.user = user;
     document.body.classList.remove('is-booting', 'is-signed-out');
     document.body.classList.toggle('is-member', !isAdmin());
@@ -697,6 +906,7 @@
       return;
     }
     forgetVisitorKey();
+    forgetEmbeddingKey();
     window.location.reload();
   }
 
@@ -758,6 +968,7 @@
         state.visitor = { provider: visitorProviders()[0]?.name || 'openai', apiKey: '', model: '', remember: false };
       }
       chooseAnswerModel();
+      chooseEmbeddingModel();
       if (!state.defaultModeChosen) {
         if (!state.modeTouched) state.mode = result.model_configured ? 'agent' : 'search';
         state.defaultModeChosen = true;
@@ -850,12 +1061,19 @@
       : '配置示例不包含实际密钥。请勿把密钥粘贴到问题或文档中。');
     assign('settings-status-notice', state.statusError || text(status?.notice) || '本页只读取服务器配置是否存在，不测试模型连接、不查询余额，也不读取实际密钥。');
     const provider = text(status?.embedding_provider, 'unknown');
-    assign('settings-embedding', provider === 'none' ? '未启用 · BM25 可独立使用' : provider === 'openai' ? 'OpenAI 兼容服务 · 已配置' : provider === 'ollama' ? 'Ollama · 已配置' : '尚未读取');
+    const serverModel = text(status?.embedding_models?.server?.model);
+    assign('settings-embedding', provider === 'none' ? '未配置 · BM25 可独立使用' : provider === 'openai' ? `OpenAI 兼容服务${serverModel ? ` · ${serverModel}` : ''} · 已配置` : provider === 'ollama' ? `Ollama${serverModel ? ` · ${serverModel}` : ''} · 已配置` : '尚未读取');
+    // The row above is the server's own configuration; this one is what the session uses.
+    assign('settings-session-embedding', status ? sessionEmbedding().name : '尚未读取');
+    assign('settings-visitor-embeddings', !status ? '尚未读取' : embeddingProviders().length
+      ? `已开启 · ${embeddingProviders().map(item => `${item.label} ${item.models.join(' / ')}`).join('；')} · 密钥不存服务器`
+      : '此实例未开启');
     assign('settings-retrieval', status ? availableRetrievals().map(mode => ({ bm25: 'BM25', vector: 'Vector', hybrid: 'Hybrid' })[mode]).join(' / ') : '尚未读取');
     assign('settings-version', status?.version ? `v${text(status.version)}` : '');
     assign('sidebar-version', status?.version ? `v${text(status.version)}` : '知屿');
     const maxMB = nonnegative(status?.limits?.upload_mb, 10) || 10;
     $$('[data-upload-limit]').forEach(element => { element.textContent = String(maxMB); });
+    renderEmbeddingModel();
   }
 
   function renderRetrieval() {
@@ -900,6 +1118,7 @@
     if (select.value !== mode) select.value = mode;
     renderRetrievalChip();
     updateRetrievalDescription();
+    renderStatus();
     renderMode();
   }
   function closeRetrievalMenu() {
@@ -923,7 +1142,11 @@
     hybrid: '结合 BM25 与向量检索；会调用所配置的 Embedding 服务。',
   };
   function updateRetrievalDescription() {
-    assign('retrieval-description', retrievalDescriptions[state.retrieval]);
+    const embedding = sessionEmbedding();
+    const own = embedding.kind === 'visitor' && state.retrieval !== 'bm25';
+    assign('retrieval-description', own
+      ? `${state.retrieval === 'hybrid' ? '结合 BM25 与向量检索' : '按语义检索'}；向量由 ${embedding.source} 生成。首次会为检索范围内的片段建立向量，可能较慢。`
+      : retrievalDescriptions[state.retrieval]);
   }
 
   // The in-browser model only does fixed RAG; it cannot drive the Agent tool loop.
@@ -953,11 +1176,13 @@
     const descriptions = {
       agent: '让 Agent 按需调用工具，查找资料并给出带引用的回答。',
       rag: state.answerModel === 'browser' ? '服务器先检索相关资料，再由你浏览器里的小模型基于片段生成回答。' : '先检索相关资料，再由模型基于片段生成回答。',
-      search: vector ? '检索资料原文，不调用语言模型；当前会使用 Embedding 服务。' : '直接检索文档原文，不调用语言模型。',
+      search: !vector ? '直接检索文档原文，不调用语言模型。'
+        : sessionEmbedding().kind === 'visitor' ? `检索资料原文，不调用语言模型；向量由 ${sessionEmbedding().source} 生成。`
+          : '检索资料原文，不调用语言模型；当前会使用 Embedding 服务。',
     };
     assign('mode-description', descriptions[state.mode]);
     const captions = { server: '服务器模型', browser: '在浏览器生成', visitor: '使用我的 API Key' };
-    assign('mode-caption', state.mode === 'search' ? (vector ? '使用向量服务' : '无需 API Key') : captions[state.answerModel] || '需要模型配置');
+    assign('mode-caption', state.mode === 'search' ? (!vector ? '无需 API Key' : sessionEmbedding().kind === 'visitor' ? '向量用我的 Key' : '使用向量服务') : captions[state.answerModel] || '需要模型配置');
     const warning = byId('mode-warning');
     const problem = state.mode !== 'search' && state.status ? answerModelProblem() : '';
     warning.hidden = !problem;
@@ -1206,6 +1431,7 @@
     assign('send-label', busy ? '请求中' : state.mode === 'search' ? '开始检索' : '发送问题');
     byId('new-chat').disabled = busy || !state.turns.length;
     byId('retrieval').disabled = busy || !state.status;
+    $$('#embedding-model, #embedding-api-key, #embedding-remember').forEach(element => { element.disabled = busy || !state.status; });
     byId('top-k').disabled = busy;
     $$('[data-prompt]').forEach(element => { element.disabled = busy; });
     $$('[data-mode]').forEach(element => { element.disabled = busy || !modeAvailable(element.dataset.mode); });
@@ -1259,6 +1485,14 @@
       if (state.answerModel === 'browser' && !byId('browser-model-load').hidden) byId('browser-model-load').focus();
       return;
     }
+    // The embedding key is needed, and sent, only when this question uses vectors.
+    const embedding = state.retrieval !== 'bm25' ? embeddingChoice() : noEmbedding;
+    if (embedding.kind === 'visitor' && embeddingKeyProblem()) {
+      composerError(`${retrievalLabels[state.retrieval]} 需要向量模型的密钥：${embeddingKeyProblem()}没有发起请求。也可以把「检索方式」改回 BM25。`);
+      renderEmbeddingKeyError(true);
+      byId('embedding-api-key').focus();
+      return;
+    }
     const useBrowserModel = state.mode === 'rag' && state.answerModel === 'browser';
     const questionLimit = Math.floor(nonnegative(browserModel()?.max_question_chars, 600)) || 600;
     if (useBrowserModel && message.length > questionLimit) {
@@ -1298,7 +1532,11 @@
     const body = useVisitorKey
       ? { ...payload, visitor_key: { provider: provider.name, api_key: state.visitor.apiKey, ...(state.visitor.model ? { model: state.visitor.model } : {}) } }
       : useBrowserModel ? { ...payload, mode: 'retrieve' } : payload;
-    const turn = { id: state.nextTurnId++, message, request: payload, modelSource: useVisitorKey ? `我的 ${provider.label} Key` : useBrowserModel ? '浏览器模型' : '', browserGenerated: useBrowserModel, response: null, error: '', pending: true, element: null };
+    // Same rule for the embedding key: a copy of the body carries it, `payload` never does.
+    const sent = embedding.kind === 'visitor'
+      ? { ...body, visitor_embedding: { provider: embedding.provider.name, model: embedding.model, api_key: embeddingApiKey(embedding) } }
+      : body;
+    const turn = { id: state.nextTurnId++, message, request: payload, embeddingSource: sessionEmbedding().source, modelSource: useVisitorKey ? `我的 ${provider.label} Key` : useBrowserModel ? '浏览器模型' : '', browserGenerated: useBrowserModel, response: null, error: '', pending: true, element: null };
     const controller = new AbortController();
     const requestState = { turnId: turn.id, controller, started: Date.now(), timer: null };
     state.inFlight = requestState;
@@ -1315,7 +1553,7 @@
       if (elapsed) elapsed.textContent = `已等待 ${Math.floor((Date.now() - requestState.started) / 1000)} 秒`;
     }, 1000);
     try {
-      let response = await postJSON('/api/chat', body, { signal: controller.signal }, 180000);
+      let response = await postJSON('/api/chat', sent, { signal: controller.signal }, 180000);
       if (!response || typeof response.answer !== 'string' || !Array.isArray(response.sources) || !Array.isArray(response.steps)) throw new Error('回答数据不完整，无法展示可信的结果。问题已保留，请重试。');
       if (useBrowserModel) {
         if (!Array.isArray(response.warnings)) response.warnings = [];
@@ -1430,7 +1668,7 @@
       const disclaimer = node('div', 'answer-disclaimer');
       disclaimer.append(icon('search'), node('span', '', turn.request.retrieval === 'bm25'
         ? '本地检索结果 · 未调用语言模型。以下是检索到的原文，不是模型生成的回答。'
-        : '检索结果 · 未调用语言模型。当前检索使用了服务器配置的 Embedding 服务。'));
+        : `检索结果 · 未调用语言模型。本轮检索的向量来自：${turn.embeddingSource || '服务器配置的 Embedding 服务'}。`));
       element.append(disclaimer);
     }
     if (turn.browserGenerated && response.model) {
@@ -1480,7 +1718,9 @@
       element.append(node('p', 'source-note', '本轮没有返回可核对的来源。可换一种问法、扩大文档范围，或先导入相关资料。'));
     }
     const meta = node('div', 'turn-meta');
-    meta.append(node('span', '', turn.request.retrieval.toUpperCase()), node('span', '', responseMode === 'search' ? '未调用语言模型' : [turn.modelSource, text(response.model, '服务器模型')].filter(Boolean).join(' · ')));
+    meta.append(node('span', '', turn.request.retrieval.toUpperCase()));
+    if (turn.request.retrieval !== 'bm25' && turn.embeddingSource) meta.append(node('span', '', turn.embeddingSource));
+    meta.append(node('span', '', responseMode === 'search' ? '未调用语言模型' : [turn.modelSource, text(response.model, '服务器模型')].filter(Boolean).join(' · ')));
     if (response.usage && Number.isFinite(Number(response.usage.input_tokens)) && Number.isFinite(Number(response.usage.output_tokens))) {
       meta.append(node('span', '', `输入 ${pluralCount(response.usage.input_tokens)} / 输出 ${pluralCount(response.usage.output_tokens)} tokens`));
     }
@@ -1852,6 +2092,9 @@
     byId('visitor-provider').addEventListener('change', visitorProviderChanged);
     ['visitor-api-key', 'visitor-model'].forEach(id => byId(id).addEventListener('input', visitorFieldChanged));
     byId('visitor-remember').addEventListener('change', visitorFieldChanged);
+    byId('embedding-model').addEventListener('change', event => setEmbeddingModel(event.target.value));
+    byId('embedding-api-key').addEventListener('input', embeddingFieldChanged);
+    byId('embedding-remember').addEventListener('change', embeddingFieldChanged);
     byId('retrieval').addEventListener('change', event => setRetrieval(event.target.value));
     byId('top-k').addEventListener('input', event => assign('top-k-output', event.target.value));
     $$('input[name="scope-mode"]').forEach(input => input.addEventListener('change', () => {

@@ -1261,3 +1261,9 @@ code { font-size: .95em; color: #7e9960; padding: 1px 4px; border-radius: 4px; b
 .browser-model-actions[hidden] { display: none; }
 .answer-text.is-streaming { white-space: pre-wrap; opacity: .85; }
 .mode-tabs button.is-unavailable { opacity: .45; cursor: not-allowed; }
+
+/* Vector model: selector, what a visitor's key would be used for, and its key form */
+.embedding-cost-note { margin-top: 6px; padding: 9px 11px; border: 1px solid #efe2c9; border-radius: 8px; background: #fcf8ee; color: #7a6740; overflow-wrap: anywhere; }
+.embedding-key-reuse { font-size: 12px; font-weight: 500; line-height: 1.8; color: #4f663f; }
+.embedding-mode-hint { margin-top: 10px; font-size: 12px; line-height: 1.8; color: #826b3d; }
+.embedding-model-field select:disabled { opacity: .65; }

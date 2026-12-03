@@ -42,6 +42,16 @@ Internal implementation contract for frontend/backend collaboration. All URLs ar
     "runtime_version": "0.2.89",
     "max_question_chars": 600
   },
+  "embedding_models": {
+    "server": null,
+    "visitor": {
+      "enabled": true,
+      "providers": [
+        {"name":"openai","label":"OpenAI","models":["text-embedding-3-small","text-embedding-3-large"]}
+      ]
+    },
+    "library_chars": 7644
+  },
   "notice": "未配置 OPENAI_API_KEY（OpenAI）；可先使用本地检索体验。"
 }
 ```
@@ -49,6 +59,8 @@ Internal implementation contract for frontend/backend collaboration. All URLs ar
 The `chat_provider` selects `openai` or `deepseek`; `provider_label` and `api_key_env` are public display metadata, never credential values. A key for the inactive provider does not mark the selected provider configured, and no fallback occurs. With `embedding_provider` set to `openai` or `ollama`, retrieval_modes includes `vector` and `hybrid`. The `model_configured` flag only means a nonempty key for the selected provider exists; it is not a connectivity or balance check.
 
 `visitor_keys` and `browser_model` tell the page which answer models to offer besides the server's (`model_configured`). Either is exactly `{"enabled": false}` when its switch (`ALLOW_VISITOR_KEYS`, `ALLOW_BROWSER_MODEL`) is off. They carry names and public defaults only: no endpoint, no key. `fallback_model_id` is for a WebGPU adapter without `shader-f16`. When the server has no key, `notice` also mentions the enabled alternatives.
+
+`embedding_models` tells the page what to offer under 向量模型. `server` is `null` when `embedding_provider` is `none`, otherwise `{"provider": "openai" | "ollama", "model": "<configured model name>"}`. `visitor` lists the provider and model ids a visitor may use with their own key, or is exactly `{"enabled": false}` when `ALLOW_VISITOR_EMBEDDINGS` is off (unset, it follows `ALLOW_VISITOR_KEYS`). `library_chars` is the number of characters of chunk text in the library, so the page can say roughly how much text a first vector search would embed. No endpoint and no key appears. `retrieval_modes` keeps its meaning: what the server can do without a visitor's key.
 
 ## GET /api/documents
 
@@ -90,7 +102,7 @@ Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`
 }
 ```
 
-`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`. `document_ids: []` means all documents. `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
+`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`; the last two need the server's embedder or a `visitor_embedding`. `document_ids: []` means all documents. `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
 
 Response:
 
@@ -137,11 +149,43 @@ Failures of the call made with the visitor's key return one fixed message per cl
 | timeout | provider timeout | 504 | `{label} 响应超时；请稍后重试，或缩小问题与资料范围。` |
 | other | anything else, including connection errors | 502 | `{label} 未能完成这次请求；请稍后重试或更换模型。服务商返回的详情不会转发到浏览器。` |
 
-A failure of the Embedding service during the same request keeps the ordinary messages; it is not attributed to the visitor's key.
+A failure of the Embedding service during the same request is not attributed to the visitor's answer key: the server's embedder keeps the ordinary messages, and a visitor's embedding key has its own table below.
+
+### Visitor embedding (`visitor_embedding`, optional)
+
+```json
+{"message":"...","mode":"search","retrieval":"hybrid","visitor_embedding":{"provider":"openai","model":"text-embedding-3-small","api_key":"sk-..."}}
+```
+
+Lets a visitor run `vector` / `hybrid` retrieval with their own embedding key, in every mode (`search`, `rag`, `agent` through the `search_knowledge` tool, and `retrieve`).
+
+- `provider` and `model` must be a row of the fixed table in `app/embedding_models.py`: today `openai` with `text-embedding-3-small` or `text-embedding-3-large`. The endpoint is the constant `https://api.openai.com/v1`, independent of `EMBEDDING_BASE_URL`, `OPENAI_BASE_URL` or anything in the server's environment. DeepSeek and Anthropic have no embeddings endpoint and are not offered.
+- `api_key`: same rule as `visitor_key.api_key` (8–256 printable ASCII characters without spaces). Held as a secret string for this request only; never stored, logged or returned.
+- All three fields are required and any other field (`base_url`, `dimensions`, ...) is rejected. An unknown provider or model, a malformed key or an extra field returns 422 whose `detail` names `visitor_embedding` (or the field) only, never the value.
+- Independent of `visitor_key`: a request may carry either, both or neither. The page sends the same OpenAI key in both objects when the visitor's answer provider is OpenAI; the server does not copy one into the other.
+- With `retrieval: "bm25"` the object is accepted and not used: no embedder is built and no provider is contacted. The page only sends it with `vector` / `hybrid`.
+- `vector` / `hybrid` without `visitor_embedding` use the server's embedder; when the server has none the request returns 400 `当前未配置该检索方式；请选择 BM25，或先在「向量模型」中选择一个向量模型`.
+- `ALLOW_VISITOR_EMBEDDINGS=false` (or unset while `ALLOW_VISITOR_KEYS=false`): any request carrying `visitor_embedding`, in any mode and with any `retrieval`, returns 403 `此实例未开启“用我的 Key 生成向量”；请把「向量模型」改为“不使用向量”或服务器向量模型`.
+- Login, the chat semaphore (429 when full), the request timeout (504) and the agent budgets apply unchanged.
+
+Vectors are cached per fingerprint `provider:official endpoint:model` (never the key), in the `embeddings` table and in one in-memory index per fingerprint, next to the server's own. A later visitor who picks the same model pays only for embedding the question; a server configured with the same official model shares the cache. The first search with a model embeds every chunk of the selected scope that has no vector yet, 32 chunks per call, storing each batch as it completes. That work may use at most 80% of `REQUEST_TIMEOUT`, counted from the start of the request; the query embedding itself is not held to it. Background embedding after an upload uses only the server's embedder.
+
+Failures of the embedding call made with the visitor's key return one fixed message per class (`{label}` is `OpenAI`, `{model}` the chosen model); upstream text is never forwarded. Every message starts with `向量模型：` so it cannot be mistaken for a problem with the answer key, and none uses 401.
+
+| Class | Upstream | Status | `detail` |
+|---|---|---|---|
+| authentication | 401, 403 | 502 | `向量模型：用于生成向量的 {label} API Key 未通过认证；请检查它是否完整、是否属于 {label}，以及账户状态。` |
+| quota or rate limit | 429, 402 | 429 | `向量模型：{label} 提示额度不足或请求过于频繁，向量没有全部生成；已完成的部分已缓存，请检查账户余额和速率限制后重试。` |
+| model not found | 404 | 502 | `向量模型：{label} 找不到 {model}，或你的 Key 无权使用它；请换一个向量模型，或改用 BM25。` |
+| timeout | provider timeout | 504 | `向量模型：{label} 的 Embedding 接口响应超时；已完成的部分已缓存，请稍后重试。` |
+| other | anything else, including connection errors | 502 | `向量模型：{label} 的 Embedding 接口未能完成这次请求；请稍后重试，或改用 BM25。服务商返回的详情不会转发到浏览器。` |
+| not finished in one request | embedding budget used up | 504 | `向量模型：资料较多，这次请求的时限内只为 {done} / {total} 个片段生成了向量（{label} {model}），已缓存；请再次发送同一问题继续，或在「检索范围」中少选几篇文档。` |
+
+Vectors of a wrong count or dimension are refused and not cached (502 `Embedding 服务返回的向量数量或维度不一致`), as for the server's embedder. In `search` mode a successful vector search with a visitor's key adds the warning `未调用对话模型；本轮向量检索用你的 OpenAI Key 调用了 {model}。`.
 
 ### Retrieve-only mode (`mode: "retrieve"`)
 
-For the model that runs in the visitor's browser. It is the retrieval step of `rag` and nothing else: same document-scope check (400 for a deleted or unknown id), same `[S1]` numbering, same `steps` entry, same `retrieval`/`top_k` handling and the same route guards as every chat request. No chat model is built, `history` is not used (a warning says so when it is sent) and the question is limited to 600 characters (400 `浏览器模型的上下文很小，问题请控制在 600 个字符以内`). `ALLOW_BROWSER_MODEL=false` returns 403 `此实例未开启浏览器模型；请改用其他回答模型或本地检索`. It was made a mode of this endpoint rather than a second endpoint so that scope, limits and error mapping cannot drift apart.
+For the model that runs in the visitor's browser. It is the retrieval step of `rag` and nothing else: same document-scope check (400 for a deleted or unknown id), same `[S1]` numbering, same `steps` entry, same `retrieval`/`top_k` handling (including `visitor_embedding`) and the same route guards as every chat request. No chat model is built, `history` is not used (a warning says so when it is sent) and the question is limited to 600 characters (400 `浏览器模型的上下文很小，问题请控制在 600 个字符以内`). `ALLOW_BROWSER_MODEL=false` returns 403 `此实例未开启浏览器模型；请改用其他回答模型或本地检索`. It was made a mode of this endpoint rather than a second endpoint so that scope, limits and error mapping cannot drift apart.
 
 Response: the usual shape with `mode: "retrieve"`, `model: null`, `usage: {}`, every source `cited: false`, and:
 

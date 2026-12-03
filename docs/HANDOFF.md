@@ -165,3 +165,22 @@ uv run --extra rerank uvicorn app.main:app --host 127.0.0.1 --port 8000
 4. 公开实例上，访客 Key 功能可被用来经本站向三家官方接口转发任意 Key 的请求（受并发上限约束），没有按来源的限流。
 
 这些改动没有处理第 5 节列出的任何待复核点。
+
+## 11. 2026-12-03 补记：访客选择向量模型
+
+工作台新增“向量模型”选择，细节见 [README](<../README.md>) 第 4 节 C 和 [契约](<api-contract.md>)，代码在 [向量模型](<../app/embedding_models.py>) 与 [检索](<../app/retrieval.py>)：
+
+- 选项为“不使用向量”、服务器向量模型（服务器配置了 Embedding 时）、以及用访客自己的 OpenAI Key 调用 text-embedding-3-small / text-embedding-3-large。请求体里是 `visitor_embedding {provider, model, api_key}`；服务商、官方地址和模型来自服务器上的固定表，Key 的处理与访客回答 Key 相同。
+- 每个请求的向量选择只解析一次：`resolve_embedding(settings, request.visitor_embedding, request.retrieval)` 得到一个 `EmbeddingChoice`（或 `None`，表示服务器自己的 Embedding），再作为 `embedding=` 传给 `Retriever.search`。本地检索、RAG、Agent 工具和 `retrieve` 模式都走这一个入口。
+- 检索器的内存向量索引从“一个”改为“每个缓存键一个”。SQLite 的 `embeddings` 表本来就以 `(chunk_id, fingerprint)` 为主键，表结构没有改动。
+- 开关 `ALLOW_VISITOR_EMBEDDINGS`：不设置时跟随 `ALLOW_VISITOR_KEYS`，可单独开关。
+
+**未验证，接手后请先实测：**
+
+1. 没有用真实的 OpenAI Key 调用过 Embedding 接口；全部用内存里的假接口测试。真实接口的报错格式、限流、每批耗时没有实测数据。
+2. 容量只是按维度推算（用随机 float32 向量量过 JSON 大小，不是真实向量）：两个模型在 10000 个片段时约占内存 184 MB、SQLite 约 1 GB。向量以 JSON 文本存储是原有做法，访客模型会让它成倍增长。
+3. 首次向量化占用单次请求（最多 `REQUEST_TIMEOUT` 的 80%），做不完时返回 504 并提示重发；没有后台任务，因为访客的 Key 不能在请求结束后继续使用。大资料库上需要重发几次没有实测。
+4. 私有团队实例上线前应决定是否关闭该开关：开启后任何成员都能用自己的 OpenAI 账户把检索范围内的全部资料文本发给 OpenAI。
+5. 没有在 Vercel 上实测；函数时限短于 `REQUEST_TIMEOUT` 时首次向量化可能被平台中断（已完成的批次仍在缓存里）。
+
+这些改动没有处理第 5 节列出的任何待复核点。

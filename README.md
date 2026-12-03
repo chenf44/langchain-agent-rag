@@ -231,6 +231,35 @@ DEFAULT_RETRIEVAL=hybrid
 
 只填写你信任且已获授权的端点。官方 OpenAI 嵌入可在 `EMBEDDING_API_KEY` 中手工填写同一 OpenAI Key；应用不自动复用任何对话密钥。第三方 Embedding 使用该服务专用密钥，不要将 OpenAI / DeepSeek Key 发往另一家服务。非本地 HTTP 地址会被配置校验拒绝。
 
+### C. 访客在页面上选择向量模型（自带 OpenAI Key）
+
+工作台“工作台配置”里，“检索方式”上方有 **向量模型**：
+
+| 选项 | 向量由谁生成 | 何时出现 |
+|---|---|---|
+| 不使用向量 · 仅 BM25 关键词检索 | 不生成 | 始终；服务器没有配置 Embedding 时的默认项 |
+| 服务器向量模型 · 模型名 | 服务器按上面 A / B 配置的服务 | 服务器配置了 `EMBEDDING_PROVIDER` 时，且为默认项 |
+| text-embedding-3-small / text-embedding-3-large · OpenAI · 用我的 Key | OpenAI 官方接口，用访客自己的 Key | `ALLOW_VISITOR_EMBEDDINGS` 开启时 |
+
+选了向量模型，“检索方式”里才有 Vector 和 Hybrid；选“不使用向量”就只剩 BM25。页面不会替访客改选：选向量模型不会自动把检索方式换成 Vector，改回“不使用向量”时若检索方式被迫回到 BM25 会弹出提示。本地检索、RAG、Agent（`search_knowledge` 工具）和浏览器模型的检索都使用同一个选择。
+
+- **密钥**：与“使用我的 API Key”同一套规则。Key 只在 Vector / Hybrid 的提问里随 `/api/chat` 请求体发送，服务器只在该请求内使用，只发往 `https://api.openai.com/v1`（不受 `EMBEDDING_BASE_URL`、`OPENAI_BASE_URL` 影响），不写数据库、日志、响应或报错。如果“回答模型”已经选了 OpenAI 并填了 Key，页面直接沿用，不用再填；否则向量模型旁会出现单独的 OpenAI Key 输入框（勾选“记住”时存为浏览器里的另一个条目 `zhiyu.visitor-embedding-key`，取消勾选或退出登录即删除）。DeepSeek 和 Claude 没有 Embedding 接口，它们的 Key 不能用于向量模型。
+- **只能选表里的模型**：服务商和模型来自 [app/embedding_models.py](<app/embedding_models.py>) 里的固定表，客户端只提交 `{provider, model, api_key}`，不能指定地址、维度或其他参数。以后要加一个 OpenAI 兼容的 Embedding 服务商，在表里加一行即可。
+- **费用与首次耗时**：某个模型第一次用于向量检索时，检索范围内还没有向量的片段会全部用访客的 Key 发给 OpenAI（每批 32 个片段，每批完成即写入缓存）。页面在选择之前就写明这一点，并显示资料库现有的文档数、片段数和大约字数。这一步最多占用 `REQUEST_TIMEOUT` 的 80%（默认 96 秒）；资料太多做不完时返回 504，说明已完成几个片段，再次发送同一问题会从断点继续，不会重做。
+- **向量缓存**：按“服务商 + 官方地址 + 模型”缓存（与服务器向量的缓存键同一格式，不含 Key），之后选择同一模型的访客直接复用，不同模型的向量互不混用。访客最多能让服务器多出表里列出的模型数（现在是 2）套向量。按满额 `MAX_TOTAL_CHUNKS=10000` 估算：内存约 61 MB + 123 MB（float32，1536 / 3072 维），SQLite 里约 0.34 GB + 0.69 GB（JSON 文本，每个片段约 34 KB / 69 KB）；这是用同维度的随机 float32 向量量出来的，不是真实向量。
+- **上传后的后台向量化** 只使用服务器自己配置的 Embedding，绝不使用访客的 Key；访客模型缺的向量在下一次有人用该模型检索时补上。重建索引的命令行不受影响。
+- **开关**：`ALLOW_VISITOR_EMBEDDINGS`。不设置时跟随 `ALLOW_VISITOR_KEYS`（默认开）：已经关闭访客 Key 的实例升级后不会突然开始把整库文本发给 OpenAI，公开演示站也无需新增环境变量。可以单独设为 `true` 或 `false`。**私有团队实例请考虑设为 `false`**：开启意味着任何成员都能用自己的 OpenAI 账户把检索范围内的全部资料文本发给 OpenAI，并让服务器保存对应的向量。关闭后带 `visitor_embedding` 的请求返回 403。
+- **报错**：OpenAI 的报错只按类别返回固定文案，并写明是“向量模型”的问题，不会说成回答模型的 Key 有问题；状态码为 502（认证失败、模型不可用、其他）、429（额度或限流）、504（超时、单次请求内没做完），不使用 401。
+
+**没有验证过的事**：没有用真实的 OpenAI Key 调用过 Embedding 接口（开发环境没有 Key，也连不到服务商），全部用内存里的假接口测试；真实接口的报错格式、限流、单批耗时和上面的容量估算都没有实测数据。
+
+浏览器验收脚本（自带临时服务器和假接口，不联网）：
+
+```bash
+uv run python -m scripts.browser_embedding_models                   # 需要本机 Google Chrome
+uv run python -m scripts.browser_embedding_models --executable-path /path/to/chromium --output shots/
+```
+
 **实现与代价：**首次向量检索按选定范围生成文段向量并缓存到 SQLite，可能较慢且产生费用；之后只嵌入查询和未缓存的新文段。精确余弦计算由 NumPy 完成，混合模式用 RRF 加权融合（语义权重更高、c=20）BM25 与向量排名。中文用 **jieba** 分词（保留整词，优于双字切分）。检索后可**重排（reranker）**精修 top-k：
 
 - `RERANK_PROVIDER=coverage`（默认，零依赖）：按查询词覆盖度加权，提升同文种片段之间的精度。词面覆盖只在同一文种的片段之间比较：候选按正文分为中文与非中文两组，各组只在自己原有的名次内重排。因此每个名次上的文种不变，片段只会和同文种的片段互换位置；同一文种内部的先后与不分组的 coverage 排序完全相同。这只约束重排这一步：coverage 不判断跨语言相关性，混合检索（hybrid）中 RRF 融合本身仍会把与问题有共同词的片段排到前面，这一点尚未解决。
@@ -314,6 +343,7 @@ uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
 | 重建索引（规划、比对、备份后一次写入） | [app/reindex.py](<app/reindex.py>)、[scripts/reindex.py](<scripts/reindex.py>) |
 | 服务端配置 | [app/config.py](<app/config.py>) |
 | 访客自带 Key、浏览器模型的提示与预算 | [app/answer_models.py](<app/answer_models.py>) |
+| 访客可选的向量模型（固定表、单次请求的选择、固定报错） | [app/embedding_models.py](<app/embedding_models.py>) |
 | 前后端接口约定 | [API 契约](<docs/api-contract.md>) |
 | 演示资料示例 | [Agentic RAG](<sample_docs/02-agentic-rag.md>) |
 
@@ -335,6 +365,7 @@ uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
 - **数据不持久**：每个函数实例启动时把 `sample_docs/` 重新载入到自己的 `/tmp`，实例回收后即消失。这种部署只适合展示示例资料，不能当作团队知识库使用。
 - **不要放私有资料**：免登录的实例上，任何能打开网址的人都能读到库里的全部内容。
 - **回答模型**：不配置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY` 时，访客仍可用“开源模型 · 在浏览器运行”或“使用我的 API Key”（两个开关默认开启，无需额外环境变量；只读访客也能用），见第 3 节“回答模型”。要关闭，设 `ALLOW_BROWSER_MODEL=false` / `ALLOW_VISITOR_KEYS=false`。配置服务器 Key 后模型费用由服务器承担，公开站点请谨慎。
+- **向量模型**：访客可以在“向量模型”里用自己的 OpenAI Key 选择 text-embedding-3-small / large（`ALLOW_VISITOR_EMBEDDINGS` 不设置时跟随 `ALLOW_VISITOR_KEYS`，所以无需新增环境变量；只读访客也能用），见第 4 节 C。向量缓存在实例自己的 `/tmp` 里，实例回收后由下一位使用该模型的访客重新生成（六篇示例资料共 36 个片段）。函数的最长执行时间如果短于 `REQUEST_TIMEOUT`，首次生成可能被平台提前中断；已完成的批次仍在缓存里，重试会继续。这一点没有在 Vercel 上实测。
 - **公开站点上的访客 Key**：任何人都能借这个站点用任意 Key 调用三家服务商的官方接口（受并发上限和超时约束），也就能借它试探某个 Key 是否有效。不能接受时请关闭 `ALLOW_VISITOR_KEYS`。
 - **静态文件不经过应用**：Vercel 在构建时把 `app/static/` 下的文件放到 CDN，这些响应不经过 FastAPI 中间件，也就不带应用设置的安全响应头。真正生效的 CSP 是 `/` 返回的 HTML 文档上的那一份（它由函数返回，带完整响应头）。浏览器模型的运行时因此设计成由页面 `import()` 的同源模块、在主线程运行：模块的编译和联网都受页面这份 CSP 约束，与它自己的响应头无关。如果改用 Worker，Worker 会按自己脚本响应的头取策略，在 Vercel 上等于没有策略，所以没有这样做。同理，不要让用户直接打开 `/static/index.html`。
 - **访问保护**：Vercel 新项目可能默认开启 Vercel Authentication，此时只有登录了 Vercel 的团队成员能打开。要对外公开，在项目的 Settings → Deployment Protection 里调整。
