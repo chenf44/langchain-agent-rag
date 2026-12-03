@@ -64,11 +64,46 @@ The `chat_provider` selects `openai` or `deepseek`; `provider_label` and `api_ke
 
 ## GET /api/documents
 
-Returns `{ "documents": [...] }`. Each document:
+Returns `{ "documents": [...] }` in library order (import time, then name). Each document:
 
 ```json
-{"id":"hex-id","name":"01-rag-basics.md","title":"RAG：让回答有据可查","type":"md","size":2800,"chunks":4,"created_at":"2026-12-02T03:00:00+00:00","is_sample":true}
+{"id":"hex-id","name":"01-rag-basics.md","title":"RAG：让回答有据可查","type":"md","size":2800,"chunks":4,"created_at":"2026-12-02T03:00:00+00:00","is_sample":true,"metadata":{"domain":"Retrieval","tags":["rag"]}}
 ```
+
+`metadata` is the document's YAML front matter as stored, returned verbatim (nested maps, lists and keys starting with `_` included); `{}` for a document without any.
+
+Optional query parameter `metadata_filter`: the URL-encoded JSON of the filter object described under [Metadata filter](#metadata-filter-metadata_filter-optional). The response then lists only the matching documents, in the same order and shape; it exists so a client can preview a filter with the server's own matching rules. `{}` and `null` mean no filter.
+
+```text
+GET /api/documents?metadata_filter=%7B%22domain%22%3A%5B%22Retrieval%22%5D%7D
+```
+
+- 422 `参数格式或范围不正确：metadata_filter` when the value is not JSON, is not a valid filter, contains a repeated JSON key, when the parameter is given more than once, or when the whole percent-encoded query string is longer than 6000 bytes. The limit is on the encoded form (a CJK character takes 9 bytes), so that the request line fits behind a reverse proxy; a filter too long for a URL can still be sent to POST /api/chat. The input is never echoed.
+- The filter values are part of the URL and therefore appear in the server's access log. POST /api/chat carries them in the body.
+- Same sign-in rule as the unfiltered listing (401 without a session when `AUTH_REQUIRED=true`). The parameter only narrows the listing: the same caller gets every document by leaving it out.
+
+## GET /api/facets
+
+What can be filtered on: the filterable metadata keys and values of the library, with document counts. Same sign-in rule as GET /api/documents (401 without a session when `AUTH_REQUIRED=true`; the anonymous visitor of an open instance may read it); it is an aggregate of the `metadata` that endpoint already returns to the same callers.
+
+```json
+{
+  "facets": [
+    {"key":"domain","documents":2,"values":[{"value":"Retrieval","count":2}],"total_values":1},
+    {"key":"tags","documents":2,"values":[{"value":"rag","count":2},{"value":"agents","count":1}],"total_values":2}
+  ],
+  "total_keys": 2,
+  "documents": 3,
+  "without_metadata": 1
+}
+```
+
+- `documents` is the size of the library and `without_metadata` the number of documents with no filterable metadata at all. **No filter can ever match those documents**, so a client that offers filtering should say how many there are. Documents imported before front matter was stored have none until they are re-indexed (`scripts/reindex.py`).
+- Per key: `documents` is how many documents have the key, `values` its values by descending `count` (documents having that value), `total_values` the number of distinct values. At most 30 values are listed per key and at most 30 keys; `total_values` and `total_keys` show when the listing was cut. A value that is not listed can still be used in a filter.
+- Keys that group documents (some value occurs in more than one document) come first, then keys where every document has its own value (titles, free text); within each group by descending `documents`, then by name.
+- Filterable are top-level scalars (text, numbers, booleans) and scalars inside a top-level list. Not listed and not matchable: nested maps, `null`, lists inside lists, keys that start with `_` (also after folding, e.g. a full-width `＿`), keys longer than 64 characters, values longer than 120 characters, and text containing control or format characters (bidi overrides, zero-width joiners, so some emoji sequences and Persian or Indic words are not filterable). One document contributes at most 200 key/value pairs, in front matter order.
+- Keys and values are shown in the spelling of the first document in library order. Spellings that differ only by case, full-/half-width form or whitespace are one key or one value; a number is listed by its text (`15` and `15.0` are `"15"`, `true` is `"true"`).
+- Nothing is stored for this: it is computed from `documents.metadata` on every call, so an upload, delete or re-index from any process is reflected at once.
 
 ## POST /api/documents
 
@@ -97,12 +132,13 @@ Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`
   "retrieval":"bm25",
   "top_k":4,
   "document_ids":[],
+  "metadata_filter":{"domain":["Retrieval"]},
   "tools":["search_knowledge","read_chunk","list_documents"],
   "history":[{"role":"user","content":"..."},{"role":"assistant","content":"..."}]
 }
 ```
 
-`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`; the last two need the server's embedder or a `visitor_embedding`. `document_ids: []` means all documents. `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
+`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`; the last two need the server's embedder or a `visitor_embedding`. `document_ids: []` means all documents; a non-empty list restricts the turn to those documents, and an id that does not exist returns 400. `metadata_filter` is optional and narrows that scope further (see [Metadata filter](#metadata-filter-metadata_filter-optional)). `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
 
 Response:
 
@@ -119,11 +155,31 @@ Response:
   ],
   "warnings":[],
   "duration_ms":1240,
-  "usage":{"input_tokens":780,"output_tokens":180}
+  "usage":{"input_tokens":780,"output_tokens":180},
+  "browser_prompt":null,
+  "scope_documents":2
 }
 ```
 
+`scope_documents` is the number of documents the turn was allowed to read (selected documents ∩ metadata filter), or `null` when it was the whole library. A client that sent a restriction can check here that it was applied: unknown request fields are ignored, so a misspelled `metadata_filter` would otherwise look like success.
+
 `steps` is observable tool/retrieval activity, **not chain of thought**. Source scores are retriever-specific ranking scores, not confidence. `cited` reflects whether `[Sx]` was used in the answer, not proof that every claim is correct. Search responses have `model: null`, quote excerpts, and visibly say no language model was called. Each turn owns its source IDs; show references within that message, not from unrelated turns. Incomplete/invalid model outputs stop the run with a prominent answer prefix and warnings; partial text is not a completed answer. Provider failures return a redacted 502. Retrieval-stage failures use the status carried by the error, with the reason in `detail`: 502 by default, 504 when cross-encoder reranking misses `RERANK_TIMEOUT`, 429 when every rerank seat is held by unfinished work (after a timeout this means the rerank worker is stuck and the service needs a restart); the un-reranked order is never returned instead. Refusals preserve visible refusal text, not hidden reasoning.
+
+### Metadata filter (`metadata_filter`, optional)
+
+```json
+{"message":"...","mode":"rag","document_ids":[],"metadata_filter":{"domain":["Retrieval","Agent"],"level":["基础"]}}
+```
+
+An object from metadata key to a list of values. A document matches when **every** key matches (AND) and, for each key, **any** of its values matches (OR). A document that lacks a key never matches, so a filter can only narrow. There is no negation, wildcard, range, substring or numeric comparison: `"15%"` does not match `"15"`.
+
+- Matching is exact after folding keys and values: Unicode NFKC (full-/half-width), case, and runs of whitespace. Numbers and booleans in a document's metadata match by their text (`15`, `15.0` and `"15"` are the same value; `true` matches `"TRUE"`). A filter value may itself be a JSON number or boolean and is treated the same way. Which keys and values exist is listed by GET /api/facets; a key or value that exists nowhere is valid input and matches nothing.
+- Limits: at most 8 keys; 1–20 values per key; key 1–64 characters, not starting with `_`; value text 1–120 characters; no control or format characters; finite numbers only. The value of a key must be a list (a bare value is rejected). Two keys that are the same after folding (`Domain` and `domain`) are rejected. Values that are the same after folding count as one.
+- Anything outside these rules returns 422 `参数格式或范围不正确：metadata_filter`, in every mode. Nothing is partly applied or silently dropped, and the input is not echoed. `null` and `{}` mean no filter. (A JSON body that repeats a key is collapsed by the JSON parser before validation, last one wins, as for every other field.)
+- **Resolved once, enforced everywhere.** The server computes the turn's scope once, `document_ids` (when non-empty) ∩ documents matching the filter, and that one list is what every part of the turn may read: the search of `search`, `rag` and `retrieve`, and in `agent` mode all three tools (`search_knowledge`, `read_chunk` and its neighbouring context, `list_documents`). With vector or hybrid retrieval only chunks of that scope are embedded, including with a visitor's embedding key.
+- **An empty scope stays empty.** When no document is in the scope the response is 200 with the fixed `answer` `当前检索范围和元数据筛选条件下没有任何文档，本轮没有检索，也没有调用语言模型。请调整筛选条件或检索范围后重试。`, the single warning `所选检索范围内没有符合元数据筛选的文档；系统不会自动扩大到全部文档。`, `sources: []`, `steps: []`, `model: null`, `usage: {}`, `browser_prompt: null` and `scope_documents: 0`. Nothing is retrieved or embedded and no model is called (so no rewrite call and no Agent run either). It never falls back to the whole library. The checks that precede it still apply: 503 without an answer model in `rag`/`agent`, 400 for a selected id that does not exist.
+- Documents without filterable metadata (see `without_metadata` in GET /api/facets) are outside every filter. Metadata written by the first, line-based front matter parser is matched by its literal stored text: an inline list stored as the text `[a, b]` is one value, `15.0` stays `"15.0"` and `yes` stays `"yes"`. Re-indexing keeps existing metadata; only a rebuild from the original file (`--originals`) re-parses it.
+- **This is a narrowing, not access control.** The caller chooses the filter and may leave it out: every signed-in user, and the anonymous visitor of an open instance, can still list every document, read any document by id and search the whole library. There is no per-user, per-role or per-document rule.
 
 ### Visitor key (`visitor_key`, optional)
 
@@ -185,7 +241,7 @@ Vectors of a wrong count or dimension are refused and not cached (502 `Embedding
 
 ### Retrieve-only mode (`mode: "retrieve"`)
 
-For the model that runs in the visitor's browser. It is the retrieval step of `rag` and nothing else: same document-scope check (400 for a deleted or unknown id), same `[S1]` numbering, same `steps` entry, same `retrieval`/`top_k` handling (including `visitor_embedding`) and the same route guards as every chat request. No chat model is built, `history` is not used (a warning says so when it is sent) and the question is limited to 600 characters (400 `浏览器模型的上下文很小，问题请控制在 600 个字符以内`). `ALLOW_BROWSER_MODEL=false` returns 403 `此实例未开启浏览器模型；请改用其他回答模型或本地检索`. It was made a mode of this endpoint rather than a second endpoint so that scope, limits and error mapping cannot drift apart.
+For the model that runs in the visitor's browser. It is the retrieval step of `rag` and nothing else: same document-scope check (400 for a deleted or unknown id), same `metadata_filter` handling (an empty scope returns the fixed answer with `browser_prompt: null`, so nothing is generated), same `[S1]` numbering, same `steps` entry, same `retrieval`/`top_k` handling (including `visitor_embedding`) and the same route guards as every chat request. No chat model is built, `history` is not used (a warning says so when it is sent) and the question is limited to 600 characters (400 `浏览器模型的上下文很小，问题请控制在 600 个字符以内`). `ALLOW_BROWSER_MODEL=false` returns 403 `此实例未开启浏览器模型；请改用其他回答模型或本地检索`. It was made a mode of this endpoint rather than a second endpoint so that scope, limits and error mapping cannot drift apart.
 
 Response: the usual shape with `mode: "retrieve"`, `model: null`, `usage: {}`, every source `cited: false`, and:
 
@@ -226,4 +282,4 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsa
 
 ## Interface direction
 
-Chinese knowledge-base app, brand 知屿; runs as a private team instance or a public read-only demo, so the page never claims that data is local. No taglines: each view has one plain title. Warm off-white workspace, deep teal/charcoal navigation rail, restrained mint accent, clear typography, roomy cards. Three functional views: 问答工作台, 文档资料库, 连接与设置. Main workspace: a one-line status of what answers this session; modes Agent / RAG / 本地检索; tool/retrieval config, real document stats; conversation and helpful starter prompts; source evidence panel or per-message source cards with readable original text; actual tool execution details. A header upload button opens real file picker. Settings show what is in use to everyone and explain the server's `.env` to administrators only (collapsed), and never ask for API secrets; the only key input is the visitor's own key in the workbench's 回答模型 control (type=password, autocomplete off, kept in memory unless the visitor opts into `localStorage`). Empty/error/loading states, keyboard accessible forms/dialogs, mobile layout. All icons/assets local or inline. No npm/build process required for app UI.
+Chinese knowledge-base app, brand 知屿; runs as a private team instance or a public read-only demo, so the page never claims that data is local. No taglines: each view has one plain title. Warm off-white workspace, deep teal/charcoal navigation rail, restrained mint accent, clear typography, roomy cards. Three functional views: 问答工作台, 文档资料库, 连接与设置. Main workspace: a one-line status of what answers this session; modes Agent / RAG / 本地检索; tool/retrieval config, real document stats; inside 检索范围 a metadata filter (one closed group per key, shown only when the library has filterable metadata; a chosen value is never removed by the page, and one that no longer exists stays ticked and blocks sending); conversation and helpful starter prompts; source evidence panel or per-message source cards with readable original text; actual tool execution details. A header upload button opens real file picker. Settings show what is in use to everyone and explain the server's `.env` to administrators only (collapsed), and never ask for API secrets; the only key input is the visitor's own key in the workbench's 回答模型 control (type=password, autocomplete off, kept in memory unless the visitor opts into `localStorage`). Empty/error/loading states, keyboard accessible forms/dialogs, mobile layout. All icons/assets local or inline. No npm/build process required for app UI.

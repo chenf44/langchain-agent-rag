@@ -44,7 +44,7 @@ OpenAI 官方模式固定允许 `https://api.openai.com/v1`，显式传 Key 和 
 - vector：实际调用 LangChain `OpenAIEmbeddings` 或 `OllamaEmbeddings`，对同一模型空间的向量计算精确余弦。
 - hybrid：两个候选列表各取前 40，用 `Σ 1/(60+rank)` 融合。融合得分不能解释成概率。
 
-若要接入 Chroma、Qdrant、pgvector 或重排器，保留 `search()` 的输出契约即可。需额外定义权限过滤在候选召回阶段还是后过滤阶段执行，避免先泄露其他范围的文本再删结果。
+若要接入 Chroma、Qdrant、pgvector 或重排器，保留 `search()` 的输出契约即可。需额外定义权限过滤在候选召回阶段还是后过滤阶段执行，避免先泄露其他范围的文本再删结果。现有的文档范围（指定文档 ∩ 元数据筛选，由 `resolve_scope()` 每次请求算一次）就是在候选召回之前生效的：范围之外的片段不参与 BM25、向量化、融合和重排。它是调用方自选的范围，不是权限。
 
 ### 工具
 
