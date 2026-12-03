@@ -18,6 +18,12 @@
     statusRequest: 0, documentsRequest: 0,
     mode: 'search', modeTouched: false, defaultModeChosen: false, retrieval: 'bm25', retrievalTouched: false,
     scope: 'all', selectedDocuments: new Set(), enabledTools: new Set(), knownTools: new Set(),
+    // Metadata filter. `facets` is what the server lists; `filter` is what the visitor
+    // chose: folded key → { key, values: Map(folded value → value) }. A choice is only
+    // ever removed by the visitor. `filterMatch` holds the ids the server says match
+    // (null while unknown), so the preview uses the server's own matching rules.
+    facets: [], facetTotals: { keys: 0, documents: 0, without: 0 }, facetsRequest: 0,
+    filter: new Map(), filterMatch: null, filterNote: '', filterRequest: 0,
     turns: [], nextTurnId: 1, inFlight: null, configOpen: false,
     uploads: [], nextUploadId: 1, uploadRunning: false, seedBusy: false,
     previewRequest: 0, previewController: null,
@@ -1119,6 +1125,9 @@
   function updateComposerSummary() {
     const scope = state.scope === 'selected' ? `已选 ${state.selectedDocuments.size} 篇文档` : '全部文档';
     assign('composer-summary-label', `${retrievalLabels[state.retrieval]} · ${scope}`);
+    // Its own element, so a narrow screen shortens the label and never hides the filter.
+    byId('composer-summary-filter').hidden = !state.filter.size;
+    assign('composer-summary-filter', state.filter.size ? `筛选 ${chosenValues()} 项` : '');
     // The visible text stays the start of the accessible name; the rest is for screen readers.
     assign('composer-summary-more', `返回 ${byId('top-k').value} 个片段。打开工作台配置`);
   }
@@ -1273,6 +1282,8 @@
         renderStats();
         renderScope();
         updateComposer();
+        // The filterable metadata changes with the library, so it is re-read with it.
+        if (!state.documentsError) loadFacets();
       }
     }
   }
@@ -1335,11 +1346,209 @@
   function updateScopeSummary() {
     const selected = state.scope === 'selected';
     const label = selected ? `已选 ${state.selectedDocuments.size} 篇` : '全部文档';
-    assign('scope-summary', label);
+    assign('scope-summary', `${label}${filterLabel()}`);
     updateComposerSummary();
+    const filtered = state.filter.size > 0;
     assign('scope-help', selected
-      ? state.selectedDocuments.size ? '只在勾选的文档中检索。' : '请至少勾选一篇文档；不会自动扩大到全部文档。'
-      : '检索知识库中的所有文档。');
+      ? !state.selectedDocuments.size ? '请至少勾选一篇文档；不会自动扩大到全部文档。'
+        : filtered ? '只在勾选的文档中检索，并且只检索符合下方筛选的文档。' : '只在勾选的文档中检索。'
+      : filtered ? '在知识库的所有文档中，只检索符合下方筛选的文档。' : '检索知识库中的所有文档。');
+    updateFilterStatus();
+  }
+
+  // ---- Metadata filter: narrows the scope further; the server applies it ----
+  // The same limits as the server (app/facets.py), which rejects anything beyond them.
+  const filterLimits = { keys: 8, values: 20, queryBytes: 6000 };
+  // Close to the server's folding (NFKC, case, whitespace). Only used to recognise a
+  // chosen value in a refreshed list; matching documents is always the server's job.
+  function foldLabel(value) { return value.normalize('NFKC').toLowerCase().split(/\s+/).filter(Boolean).join(' '); }
+  function chosenValues() {
+    let count = 0;
+    state.filter.forEach(entry => { count += entry.values.size; });
+    return count;
+  }
+  function filterLabel() { return state.filter.size ? ` · 筛选 ${chosenValues()} 项` : ''; }
+  // The request field: { key: [value, …] }, or null when nothing is chosen.
+  function currentFilter() {
+    if (!state.filter.size) return null;
+    return Object.fromEntries(Array.from(state.filter.values(), entry => [entry.key, Array.from(entry.values.values())]));
+  }
+  function describeFilter(filter) {
+    const described = Object.entries(filter).map(([key, values]) => `${key}＝${Array.isArray(values) ? values.join(' 或 ') : ''}`).join('；');
+    return described.length > 120 ? `${described.slice(0, 120)}…` : described;
+  }
+
+  async function loadFacets() {
+    const request = ++state.facetsRequest;
+    try {
+      const result = await api('/api/facets');
+      if (request !== state.facetsRequest) return;
+      if (!result || !Array.isArray(result.facets)) throw new Error('筛选项格式不完整。');
+      state.facets = result.facets.filter(facet => facet && typeof facet.key === 'string' && Array.isArray(facet.values)).map(facet => {
+        const values = facet.values.filter(item => item && typeof item.value === 'string');
+        return { key: facet.key, values, total: Math.max(values.length, Math.floor(nonnegative(facet.total_values))) };
+      });
+      state.facetTotals = { keys: Math.floor(nonnegative(result.total_keys)), documents: Math.floor(nonnegative(result.documents)), without: Math.floor(nonnegative(result.without_metadata)) };
+    } catch {
+      if (request !== state.facetsRequest) return;
+      // The previous list stays. What was chosen is kept either way and still sent.
+    }
+    renderFilter();
+    refreshFilterMatch();
+  }
+
+  // One closed <details> per key. A chosen value the server no longer lists is still
+  // shown, ticked: dropping it here would silently widen the next search.
+  function renderFilter() {
+    const container = byId('scope-filter-groups');
+    const opened = new Set($$('details[open]', container).map(element => element.dataset.key));
+    const groups = new Map();
+    state.facets.forEach(facet => groups.set(foldLabel(facet.key), { key: facet.key, total: facet.total, rows: facet.values.map(item => ({ value: item.value, count: Math.floor(nonnegative(item.count)) })) }));
+    const keysCut = state.facetTotals.keys > state.facets.length;
+    state.filter.forEach((entry, foldedKey) => {
+      let group = groups.get(foldedKey);
+      if (group) entry.key = group.key;
+      else groups.set(foldedKey, group = { key: entry.key, total: 0, rows: [], missing: keysCut ? 'unlisted' : 'gone' });
+      const cut = group.total > group.rows.length;
+      entry.values.forEach((value, folded) => {
+        const listed = group.rows.find(row => foldLabel(row.value) === folded);
+        if (listed) entry.values.set(folded, listed.value);
+        else group.rows.push({ value, count: 0, missing: group.missing || (cut ? 'unlisted' : 'gone') });
+      });
+    });
+    container.replaceChildren();
+    groups.forEach((group, foldedKey) => {
+      const details = node('details', 'hint-details facet-group');
+      details.dataset.key = foldedKey;
+      details.open = opened.has(foldedKey) || state.filter.has(foldedKey);
+      const summary = node('summary');
+      summary.append(node('span', 'facet-key', group.key), node('span', 'facet-summary'));
+      const values = node('div', 'facet-values');
+      group.rows.forEach(row => {
+        const label = node('label', `scope-document facet-value${row.missing ? ' is-missing' : ''}`);
+        const input = node('input');
+        input.type = 'checkbox';
+        input.checked = Boolean(state.filter.get(foldedKey)?.values.has(foldLabel(row.value)));
+        input.disabled = Boolean(state.inFlight);
+        input.addEventListener('change', () => toggleFilterValue(foldedKey, group.key, row.value, input));
+        const count = row.missing === 'gone' ? '0 篇 · 已不在知识库' : row.missing ? '未列出 · 仍会用于筛选' : `${pluralCount(row.count)} 篇`;
+        label.append(input, node('span', 'facet-value-text', row.value), node('span', 'facet-count', count));
+        values.append(label);
+      });
+      const listed = group.rows.filter(row => !row.missing).length;
+      if (group.total > listed) values.append(node('p', 'scope-empty', `只列出最常见的 ${listed} 个取值（共 ${group.total} 个）。`));
+      details.append(summary, values);
+      container.append(details);
+    });
+    if (keysCut) container.append(node('p', 'scope-empty', `只列出 ${state.facets.length} 个字段（共 ${state.facetTotals.keys} 个）。`));
+    byId('scope-filter').hidden = !groups.size;
+    updateFilterSummary();
+  }
+
+  // The parts that change with every tick, updated in place so focus stays on the box.
+  function updateFilterSummary() {
+    $$('#scope-filter-groups > details').forEach(details => {
+      const chosen = state.filter.get(details.dataset.key)?.values.size || 0;
+      const facet = state.facets.find(item => foldLabel(item.key) === details.dataset.key);
+      const total = facet ? `${pluralCount(facet.total)} 个取值` : state.facetTotals.keys > state.facets.length ? '未列出' : '已不在知识库';
+      $('.facet-summary', details).textContent = chosen ? `已选 ${chosen} · ${total}` : total;
+    });
+    byId('scope-filter-clear').hidden = !state.filter.size;
+    updateScopeSummary();
+  }
+
+  function toggleFilterValue(foldedKey, key, value, input) {
+    const entry = state.filter.get(foldedKey);
+    if (input.checked) {
+      const full = entry ? entry.values.size >= filterLimits.values : state.filter.size >= filterLimits.keys;
+      if (full) {
+        input.checked = false;
+        const message = entry ? `每个字段最多选择 ${filterLimits.values} 个取值。` : `最多同时按 ${filterLimits.keys} 个字段筛选。`;
+        assign('scope-filter-status', message);
+        announce(message);
+        return;
+      }
+      if (entry) entry.values.set(foldLabel(value), value);
+      else state.filter.set(foldedKey, { key, values: new Map([[foldLabel(value), value]]) });
+    } else if (entry) {
+      entry.values.delete(foldLabel(value));
+      if (!entry.values.size) state.filter.delete(foldedKey);
+    }
+    hideComposerError();
+    updateFilterSummary();
+    refreshFilterMatch();
+  }
+
+  function clearFilter() {
+    if (state.inFlight) return;
+    state.filter.clear();
+    hideComposerError();
+    renderFilter();
+    refreshFilterMatch();
+    byId('scope-details').firstElementChild.focus();
+  }
+
+  // Asks the server which documents the filter matches (GET carries it in the URL, so a
+  // very long filter has no preview; the question itself always sends it in the body).
+  async function refreshFilterMatch() {
+    const request = ++state.filterRequest;
+    const filter = currentFilter();
+    state.filterMatch = null;
+    state.filterNote = '';
+    if (filter) {
+      const query = `metadata_filter=${encodeURIComponent(JSON.stringify(filter))}`;
+      if (query.length > filterLimits.queryBytes) state.filterNote = '筛选条件较多，无法预览匹配数量';
+      else {
+        state.filterNote = '正在核对匹配的文档…';
+        updateFilterStatus();
+        try {
+          const result = await api(`/api/documents?${query}`);
+          if (request !== state.filterRequest) return;
+          if (!result || !Array.isArray(result.documents)) throw new Error('匹配结果格式不完整。');
+          state.filterMatch = new Set(result.documents.map(doc => doc?.id).filter(id => typeof id === 'string'));
+          state.filterNote = '';
+        } catch {
+          if (request !== state.filterRequest) return;
+          state.filterNote = '暂时无法预览匹配数量';
+        }
+      }
+    }
+    updateFilterStatus();
+  }
+
+  // Documents the next question can read, as far as the server has confirmed; null = unknown.
+  function filteredScopeSize() {
+    if (!state.filter.size || !state.filterMatch) return null;
+    if (state.scope !== 'selected') return state.filterMatch.size;
+    return Array.from(state.selectedDocuments).filter(id => state.filterMatch.has(id)).length;
+  }
+
+  function updateFilterStatus() {
+    const without = state.facetTotals.without;
+    const unreachable = without ? `${pluralCount(without)} 篇文档没有可筛选的元数据` : '';
+    let message = unreachable ? `${unreachable}，启用筛选后不会被检索。` : '';
+    if (state.filter.size) {
+      const size = filteredScopeSize();
+      if (size === null) message = state.filterNote.endsWith('…') ? state.filterNote : `${state.filterNote || '尚未核对匹配数量'}；发送时服务器仍会应用筛选。`;
+      else if (!size) message = '当前检索范围内没有文档符合筛选条件；发送时不会自动扩大到全部文档。';
+      else message = state.scope === 'selected' ? `勾选的文档中有 ${pluralCount(size)} 篇符合筛选条件。` : `有 ${pluralCount(size)} 篇文档符合筛选条件。`;
+      if (unreachable && size !== null) message += `另有 ${unreachable}，筛选后不会被检索。`;
+    }
+    const status = byId('scope-filter-status');
+    status.textContent = message;
+    status.classList.toggle('is-empty-scope', Boolean(state.filter.size) && filteredScopeSize() === 0);
+  }
+
+  // Front matter as text for the document preview. Keys starting with "_" are internal.
+  function metadataEntries(metadata) {
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return [];
+    const clip = (value, limit) => value.length > limit ? `${value.slice(0, limit)}…` : value;
+    const show = value => value === null || value === undefined || value === '' ? '—'
+      : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    return Object.entries(metadata).filter(([key]) => !key.trim().startsWith('_')).slice(0, 40).map(([key, value]) => [
+      clip(key, 80),
+      clip(Array.isArray(value) && value.every(item => item === null || typeof item !== 'object') ? value.map(show).join('、') || '—' : show(value), 300),
+    ]);
   }
 
   function renderLibrary() {
@@ -1458,7 +1667,7 @@
     byId('top-k').disabled = busy;
     $$('[data-prompt]').forEach(element => { element.disabled = busy; });
     $$('[data-mode]').forEach(element => { element.disabled = busy || !modeAvailable(element.dataset.mode); });
-    $$('input[name="scope-mode"], #scope-list input').forEach(element => { element.disabled = busy; });
+    $$('input[name="scope-mode"], #scope-list input, #scope-filter-groups input, #scope-filter-clear').forEach(element => { element.disabled = busy; });
     byId('welcome').hidden = Boolean(state.turns.length);
   }
   function fillQuestion(question) {
@@ -1529,6 +1738,14 @@
       revealConfig(byId('scope-details').firstElementChild);
       return;
     }
+    const filter = currentFilter();
+    if (filter && filteredScopeSize() === 0) {
+      // The server would answer the same; saying so here keeps the question in the box.
+      composerError('当前检索范围内没有文档符合元数据筛选条件，没有发起请求。请调整筛选或检索范围；不会自动扩大到全部文档。');
+      byId('scope-details').open = true;
+      revealConfig(byId('scope-details').firstElementChild);
+      return;
+    }
     // Retain complete, recent user/assistant pairs within the server's history budget.
     const history = [];
     let historyLength = 0;
@@ -1546,6 +1763,8 @@
       document_ids: state.scope === 'selected' ? Array.from(state.selectedDocuments) : [],
       tools: Array.from(new Set([requiredTool.name, ...tools])), history,
     };
+    // Omitted when nothing is chosen; with it the server narrows every search of the turn.
+    if (filter) payload.metadata_filter = filter;
     // The key rides only in the request body below. It is never part of `payload`, which
     // the turn keeps for rendering and retries.
     const provider = useVisitorKey ? visitorProvider() : null;
@@ -1687,7 +1906,9 @@
       if (typeof source.id === 'string') sourceElements.set(source.id, card);
       return card;
     });
-    if (responseMode === 'search') {
+    // The scope was empty: the server neither searched nor called a model.
+    const emptyScope = response.scope_documents === 0;
+    if (responseMode === 'search' && !emptyScope) {
       const disclaimer = node('div', 'answer-disclaimer');
       disclaimer.append(icon('search'), node('span', '', turn.request.retrieval === 'bm25'
         ? '未调用语言模型。以下是检索到的原文，不是模型生成的回答。'
@@ -1725,7 +1946,7 @@
       element.append(node('p', 'response-warning', warning));
     });
     if (response.steps.length) element.append(createTrace(response.steps, responseMode));
-    else element.append(node('p', 'source-note', '服务器没有返回工具或检索记录。'));
+    else if (!emptyScope) element.append(node('p', 'source-note', '服务器没有返回工具或检索记录。'));
     if (sources.length) {
       const section = node('section', 'source-section');
       section.setAttribute('aria-label', '这轮回答的来源与原文');
@@ -1739,13 +1960,15 @@
       sectionHead.append(expand);
       section.append(sectionHead, ...sourceCards, node('p', 'source-note', '来源编号仅属于本轮回答。「已引用」只表示回答使用了该编号，不保证每个结论都正确。分数是检索排序分数，不是置信度。'));
       element.append(section);
-    } else {
+    } else if (!emptyScope) {
       element.append(node('p', 'source-note', '本轮没有返回可核对的来源。可以换一种问法，或扩大检索范围。'));
     }
     const meta = node('div', 'turn-meta');
     meta.append(node('span', '', retrievalLabels[turn.request.retrieval] || turn.request.retrieval));
     if (turn.request.retrieval !== 'bm25' && turn.embeddingSource) meta.append(node('span', '', turn.embeddingSource));
-    meta.append(node('span', '', responseMode === 'search' ? '未调用语言模型' : [turn.modelSource, text(response.model, '服务器模型')].filter(Boolean).join(' · ')));
+    meta.append(node('span', '', responseMode === 'search' || emptyScope ? '未调用语言模型' : [turn.modelSource, text(response.model, '服务器模型')].filter(Boolean).join(' · ')));
+    if (turn.request.metadata_filter) meta.append(node('span', 'turn-filter', `筛选 ${describeFilter(turn.request.metadata_filter)}`));
+    if (Number.isFinite(response.scope_documents)) meta.append(node('span', '', `范围 ${pluralCount(response.scope_documents)} 篇文档`));
     if (response.usage && Number.isFinite(Number(response.usage.input_tokens)) && Number.isFinite(Number(response.usage.output_tokens))) {
       meta.append(node('span', '', `输入 ${pluralCount(response.usage.input_tokens)} / 输出 ${pluralCount(response.usage.output_tokens)} tokens`));
     }
@@ -2124,6 +2347,18 @@
       assign('preview-meta', `${text(result.document.name)} · ${formatBytes(result.document.size)} · ${result.chunks.length} 个片段`);
       if (result.document.text_origin === 'reconstructed') byId('preview-meta').textContent += ' · 文本由旧版片段拼接重建，换行与分隔可能与原件不同';
       body.replaceChildren();
+      const metadata = metadataEntries(result.document.metadata);
+      if (metadata.length) {
+        const section = node('section', 'preview-metadata');
+        const list = node('dl');
+        metadata.forEach(([key, value]) => {
+          const row = node('div');
+          row.append(node('dt', '', key), node('dd', '', value));
+          list.append(row);
+        });
+        section.append(node('h3', 'preview-chunk-heading', '元数据'), list);
+        body.append(section);
+      }
       let highlight;
       result.chunks.forEach((chunk, index) => {
         const section = node('section', 'preview-chunk');
@@ -2387,6 +2622,7 @@
       renderScope();
       hideComposerError();
     }));
+    byId('scope-filter-clear').addEventListener('click', clearFilter);
     byId('composer-summary').addEventListener('click', () => revealConfig(byId('retrieval')));
     byId('config-toggle').addEventListener('click', () => setConfigOpen(!state.configOpen));
     byId('config-close').addEventListener('click', () => {

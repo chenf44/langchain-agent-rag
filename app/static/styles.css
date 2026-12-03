@@ -1210,3 +1210,34 @@ h5.md-heading { font-size: 1.05em; }
 @media print {
   .app-shell { background: none; }
 }
+
+/* ---------- Metadata filter inside 检索范围; document metadata in the preview ---------- */
+.scope-filter { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #e3e9da; }
+.scope-filter-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.scope-filter-title { margin: 0; color: #3f5536; font-size: 13px; font-weight: 600; line-height: 1.5; }
+.scope-filter-groups { display: flex; flex-direction: column; max-height: 320px; margin-top: 6px; padding-right: 3px; overflow-y: auto; scrollbar-width: thin; }
+.facet-group { margin-top: 0; }
+.facet-group > summary { align-items: center; cursor: pointer; }
+.facet-group > summary::before { margin-top: 0; }
+.facet-key { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.facet-summary { flex: 0 0 auto; color: var(--text-muted); font-size: 11px; font-weight: 400; white-space: nowrap; }
+.facet-values { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 8px 11px; }
+.facet-value { align-items: center; cursor: pointer; }
+.facet-value input { margin-top: 0; flex: 0 0 auto; }
+.facet-value-text { flex: 1 1 auto; min-width: 0; }
+.facet-count { flex: 0 0 auto; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.facet-value.is-missing { flex-wrap: wrap; background: #fbf6eb; }
+.facet-value.is-missing .facet-count { color: #735a2c; }
+.facet-values > .scope-empty { padding: 2px 0; color: var(--text-muted); }
+.scope-filter-groups > .scope-empty { color: var(--text-muted); }
+.scope-filter-status:empty { display: none; }
+.composer-summary-filter { flex: 0 0 auto; padding: 0 7px; border-radius: 999px; background: var(--mint); color: #2d5138; font-weight: 600; }
+.composer-send { flex: 0 0 auto; }
+.send-button { white-space: nowrap; }
+.scope-filter-status.is-empty-scope { color: #735a2c; }
+.turn-filter { max-width: 100%; overflow-wrap: anywhere; }
+.preview-metadata + .preview-chunk { margin-top: 25px; }
+.preview-metadata dl { display: grid; gap: 6px; margin: 0; padding: 12px 14px; border-radius: var(--radius-control); background: #f7f9f2; font-size: 12px; line-height: 1.7; }
+.preview-metadata dl > div { display: grid; grid-template-columns: minmax(84px, 28%) minmax(0, 1fr); gap: 10px; }
+.preview-metadata dt { color: var(--text-muted); overflow-wrap: anywhere; }
+.preview-metadata dd { margin: 0; color: #43583a; overflow-wrap: anywhere; white-space: pre-wrap; }
