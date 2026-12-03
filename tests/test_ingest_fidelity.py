@@ -96,6 +96,39 @@ def test_oversized_front_matter_stays_as_content():
     assert extract_front_matter(text) == ({}, text)
 
 
+@pytest.mark.parametrize(
+    "number",
+    [
+        "9" * 4301,  # one digit past Python's limit for int <-> decimal text
+        "-" + "9" * 5000,
+        "0x" + "F" * 5000,  # built without error, but cannot be written as JSON
+        "0b" + "1" * 15000,
+    ],
+)
+def test_front_matter_with_an_unstorable_integer_stays_as_content(number):
+    text = f"---\nweight: {number}\n---\nbody\n"
+    assert extract_front_matter(text) == ({}, text)
+    nested = f"---\ntags: [a, {{deep: {number}}}]\n---\nbody\n"
+    assert extract_front_matter(nested) == ({}, nested)
+
+
+def test_upload_with_a_huge_integer_in_front_matter_is_not_a_server_error(client):
+    for name, number in (("dec.md", "9" * 5000), ("hex.md", "0x" + "F" * 5000)):
+        text = f"---\nweight: {number}\n---\n# {name}\n\n正文 {name}。"
+        response = client.post(
+            "/api/documents", files={"file": (name, text.encode(), "text/plain")}
+        )
+        assert response.status_code == 200, name
+        assert response.json()["document"]["metadata"] == {}
+    # The largest integer that still fits is kept as a number and survives the listing.
+    text = "---\nweight: " + "9" * 4300 + "\n---\n# 大数\n\n正文。"
+    response = client.post(
+        "/api/documents", files={"file": ("big.md", text.encode(), "text/plain")}
+    )
+    assert response.json()["document"]["metadata"] == {"weight": int("9" * 4300)}
+    assert len(client.get("/api/documents").json()["documents"]) == 3
+
+
 def test_alias_bomb_is_neither_expanded_nor_stored(tmp_path):
     bomb = "---\na: &a [x, x, x, x, x, x, x, x, x]\n"
     for level in "bcdefghij":

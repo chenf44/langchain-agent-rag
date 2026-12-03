@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import io
 import itertools
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -107,11 +108,21 @@ def parse_front_matter(block: str) -> dict | None:
     except RecursionError:
         # A few hundred nested brackets exhaust the parser's stack; not a mapping either.
         return None
+    except ValueError:
+        # PyYAML builds integers with int(), which refuses more than 4300 decimal digits.
+        return None
     if data is None:
         return {}
     if not isinstance(data, dict):
         return None
-    return _jsonable(data)
+    metadata = _jsonable(data)
+    try:
+        # A hexadecimal or binary literal can still build an integer that large; it could
+        # not be written to the metadata column, so the block is not usable metadata.
+        json.dumps(metadata)
+    except ValueError:
+        return None
+    return metadata
 
 
 def extract_front_matter(text: str) -> tuple[dict, str]:
