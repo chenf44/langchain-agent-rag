@@ -223,7 +223,25 @@ uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
 
 前端是本地静态 HTML/CSS/JavaScript，无第三方 CDN。技术依赖由 [pyproject.toml](<pyproject.toml>) 声明，由 [uv.lock](<uv.lock>) 锁定，并提供 [pip 依赖清单](<requirements.txt>)。进一步扩展请看 [架构说明](<docs/architecture.md>)。
 
-## 8. 安全与生产化边界
+## 8. 部署到 Vercel（公开演示）
+
+仓库无需额外配置文件：Vercel 会识别 `app/main.py` 里的 FastAPI 实例，并按 `uv.lock` 安装依赖。在项目的环境变量里设置：
+
+| 变量 | 值 | 原因 |
+|---|---|---|
+| `DATA_DIR` | `/tmp/zhiyu-data` | 函数的项目目录只读，只有 `/tmp` 可写。 |
+| `AUTH_REQUIRED` | `false` | 账号存在 SQLite 里，而 `/tmp` 不持久，登录无法使用。 |
+| `OPEN_ACCESS_ROLE` | `member` | 访客只能检索和提问，不能导入、载入示例或删除。 |
+| `ALLOWED_HOSTS` | `*.vercel.app,127.0.0.1,localhost` | 默认只放行本机主机名；绑定自定义域名时把它加进来。 |
+
+需要知道的限制：
+
+- **数据不持久**：每个函数实例启动时把 `sample_docs/` 重新载入到自己的 `/tmp`，实例回收后即消失。这种部署只适合展示示例资料，不能当作团队知识库使用。
+- **不要放私有资料**：免登录的实例上，任何能打开网址的人都能读到库里的全部内容。
+- **回答模型**：不配置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY` 时只有“本地检索”可用。配置后模型费用由服务器的 Key 承担，公开站点请谨慎。
+- **访问保护**：Vercel 新项目可能默认开启 Vercel Authentication，此时只有登录了 Vercel 的团队成员能打开。要对外公开，在项目的 Settings → Deployment Protection 里调整。
+
+## 9. 安全与生产化边界
 
 - 默认仅监听回环地址。团队版已有账号登录和管理员 / 成员两种角色；还没有按文档划分的访问权限（ACL）和操作审计日志。
 - Agent 工具只读且只面向知识库；文档和模型输出按文本安全渲染，不执行其中脚本。
