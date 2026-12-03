@@ -1,6 +1,6 @@
 # 知屿 · Agent + RAG API contract
 
-Internal implementation contract for frontend/backend collaboration. All URLs are same-origin. No API keys are accepted by or returned to the browser. JSON errors use `{ "detail": "中文说明" }`. Bind the app to localhost by default.
+Internal implementation contract for frontend/backend collaboration. All URLs are same-origin. No API key is ever returned to the browser. The server's own keys are never accepted from it; the only key a request may carry is a visitor's own provider key in `visitor_key` (see POST /api/chat), used for that request and never stored, logged or echoed. JSON errors use `{ "detail": "中文说明" }`. Bind the app to localhost by default.
 
 ## GET /api/status
 
@@ -24,11 +24,31 @@ Internal implementation contract for frontend/backend collaboration. All URLs ar
     {"name":"list_documents","label":"浏览资料目录","description":"查看已导入的文档清单","required":false}
   ],
   "limits": {"upload_mb":10,"top_k":8},
+  "visitor_keys": {
+    "enabled": true,
+    "providers": [
+      {"name":"openai","label":"OpenAI","default_model":"gpt-6.1-terra"},
+      {"name":"deepseek","label":"DeepSeek","default_model":"deepseek-flash"},
+      {"name":"anthropic","label":"Claude","default_model":"claude-opus-5-5"}
+    ]
+  },
+  "browser_model": {
+    "enabled": true,
+    "label": "Qwen2.5 1.5B Instruct",
+    "model_id": "Qwen2.5-1.5B-Instruct-q4f16_1-MLC",
+    "fallback_model_id": "Qwen2.5-1.5B-Instruct-q4f32_1-MLC",
+    "context_window": 4096,
+    "runtime": "/static/vendor/web-llm/index.js",
+    "runtime_version": "0.2.89",
+    "max_question_chars": 600
+  },
   "notice": "未配置 OPENAI_API_KEY（OpenAI）；可先使用本地检索体验。"
 }
 ```
 
 The `chat_provider` selects `openai` or `deepseek`; `provider_label` and `api_key_env` are public display metadata, never credential values. A key for the inactive provider does not mark the selected provider configured, and no fallback occurs. With `embedding_provider` set to `openai` or `ollama`, retrieval_modes includes `vector` and `hybrid`. The `model_configured` flag only means a nonempty key for the selected provider exists; it is not a connectivity or balance check.
+
+`visitor_keys` and `browser_model` tell the page which answer models to offer besides the server's (`model_configured`). Either is exactly `{"enabled": false}` when its switch (`ALLOW_VISITOR_KEYS`, `ALLOW_BROWSER_MODEL`) is off. They carry names and public defaults only: no endpoint, no key. `fallback_model_id` is for a WebGPU adapter without `shader-f16`. When the server has no key, `notice` also mentions the enabled alternatives.
 
 ## GET /api/documents
 
@@ -70,7 +90,7 @@ Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`
 }
 ```
 
-`mode` is `agent`, `rag`, or `search`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require a configured server-side key for the selected OpenAI/DeepSeek provider, otherwise return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`. `document_ids: []` means all documents. `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
+`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`. `document_ids: []` means all documents. `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
 
 Response:
 
@@ -93,6 +113,73 @@ Response:
 
 `steps` is observable tool/retrieval activity, **not chain of thought**. Source scores are retriever-specific ranking scores, not confidence. `cited` reflects whether `[Sx]` was used in the answer, not proof that every claim is correct. Search responses have `model: null`, quote excerpts, and visibly say no language model was called. Each turn owns its source IDs; show references within that message, not from unrelated turns. Incomplete/invalid model outputs stop the run with a prominent answer prefix and warnings; partial text is not a completed answer. Provider failures return a redacted 502. Retrieval-stage failures use the status carried by the error, with the reason in `detail`: 502 by default, 504 when cross-encoder reranking misses `RERANK_TIMEOUT`, 429 when every rerank seat is held by unfinished work (after a timeout this means the rerank worker is stuck and the service needs a restart); the un-reranked order is never returned instead. Refusals preserve visible refusal text, not hidden reasoning.
 
+### Visitor key (`visitor_key`, optional)
+
+```json
+{"message":"...","mode":"rag","visitor_key":{"provider":"openai","api_key":"sk-...","model":"gpt-6.1-terra"}}
+```
+
+- `provider`: `openai`, `deepseek` or `anthropic`. Nothing else about the connection comes from the client: endpoints are constants (`https://api.openai.com/v1`, `https://api.deepseek.com`, `https://api.anthropic.com`), independent of the server's own base-URL settings.
+- `api_key`: 8–256 printable ASCII characters without spaces. Held as a secret string, used to build one model object for this request, then dropped.
+- `model`: optional, `^[A-Za-z0-9][A-Za-z0-9._:-]*$`, at most 64 characters; omitted means the provider's `default_model` from `/api/status`.
+- Any other field inside `visitor_key` is rejected. Invalid provider, key or model returns 422 whose `detail` names the field only, never the value.
+- Used by `rag` and `agent`; ignored by `search` and `retrieve`. When present, the server's own key is not used for that request. The response's `model` is the model actually called.
+- Login, the chat semaphore (429 when full), the request timeout (504), agent step and tool budgets and output-token limits apply unchanged. Reasoning and thinking options stay server-controlled.
+- `ALLOW_VISITOR_KEYS=false`: any request carrying `visitor_key` returns 403 `此实例未开启“使用我的 API Key”；请改用服务器模型或本地检索`.
+
+Failures of the call made with the visitor's key return one fixed message per class (`{label}` is `OpenAI`, `DeepSeek` or `Claude`); upstream text is never forwarded because it can quote the key. No class uses 401, which the page reserves for an expired sign-in.
+
+| Class | Upstream | Status | `detail` |
+|---|---|---|---|
+| authentication | 401, 403 | 502 | `你填写的 {label} API Key 未通过认证；请检查密钥是否完整、是否属于 {label}，以及账户状态。` |
+| quota or rate limit | 429, 402 | 429 | `{label} 提示额度不足或请求过于频繁；请检查你的账户余额和速率限制后重试。` |
+| model not found | 404 | 502 | `{label} 找不到所填模型，或你的 Key 无权使用它；请检查模型名称，或留空使用默认模型。` |
+| timeout | provider timeout | 504 | `{label} 响应超时；请稍后重试，或缩小问题与资料范围。` |
+| other | anything else, including connection errors | 502 | `{label} 未能完成这次请求；请稍后重试或更换模型。服务商返回的详情不会转发到浏览器。` |
+
+A failure of the Embedding service during the same request keeps the ordinary messages; it is not attributed to the visitor's key.
+
+### Retrieve-only mode (`mode: "retrieve"`)
+
+For the model that runs in the visitor's browser. It is the retrieval step of `rag` and nothing else: same document-scope check (400 for a deleted or unknown id), same `[S1]` numbering, same `steps` entry, same `retrieval`/`top_k` handling and the same route guards as every chat request. No chat model is built, `history` is not used (a warning says so when it is sent) and the question is limited to 600 characters (400 `浏览器模型的上下文很小，问题请控制在 600 个字符以内`). `ALLOW_BROWSER_MODEL=false` returns 403 `此实例未开启浏览器模型；请改用其他回答模型或本地检索`. It was made a mode of this endpoint rather than a second endpoint so that scope, limits and error mapping cannot drift apart.
+
+Response: the usual shape with `mode: "retrieve"`, `model: null`, `usage: {}`, every source `cited: false`, and:
+
+```json
+{
+  "answer": "",
+  "browser_prompt": {
+    "messages": [{"role":"system","content":"..."},{"role":"user","content":"资料：\n[S1] 标题\n原文...\n\n问题：...\n请只依据上面的资料回答，并在句子后标注来源编号。"}],
+    "max_tokens": 640,
+    "temperature": 0.2,
+    "context_window": 4096,
+    "included_sources": ["S1","S2"],
+    "truncated_sources": [],
+    "unverified_marker": "[来源未验证]",
+    "unknown_citation_warning": "模型生成了不存在的引用编号，已标记为“来源未验证”。",
+    "uncited_warning": "浏览器小模型没有在回答中标注来源编号；请对照下方列出的检索片段核对，不能视为已验证的回答依据。"
+  }
+}
+```
+
+The prompt is plain text and is cut to an estimated 3200 tokens (the server has no tokenizer for the model, so the estimate is deliberately high: 1.2 per non-ASCII character, 0.35 per ASCII letter or space, 1 per other ASCII character), leaving room for `max_tokens` inside the 4096-token window. Passages enter in rank order; the first one that does not fit is truncated if a useful part fits, and the rest are left out. `sources` still lists every retrieved passage in full; `included_sources` says which ones the model saw, and a warning explains any omission. The browser passes `messages`, `max_tokens` and `temperature` to the runtime, then applies the citation check itself: an `[Sx]` outside `included_sources` becomes `unverified_marker` plus `unknown_citation_warning`, and an answer citing nothing gets `uncited_warning`. With no evidence, `browser_prompt` is `null` and `answer` is the same fixed text `rag` returns, so nothing is generated. Other modes always return `browser_prompt: null`.
+
+## Content-Security-Policy
+
+Sent on every response the application serves. With `ALLOW_BROWSER_MODEL=false`:
+
+```text
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
+```
+
+With `ALLOW_BROWSER_MODEL=true` (default) and the default `BROWSER_MODEL_CONNECT_SRC`:
+
+```text
+default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://raw.githubusercontent.com; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
+```
+
+`BROWSER_MODEL_CONNECT_SRC` must be space-separated `https://host` sources (a leading `*.` is allowed; no bare wildcard, path, scheme other than https, or keyword). On a host that serves `/static` from a CDN without application headers, the policy that governs the page is the one on the document returned by `/`; the model runtime is a same-origin module imported by that page and runs on its main thread, so it is governed by that policy too.
+
 ## Interface direction
 
-Chinese local single-user app, brand 知屿 / KNOWLEDGE STUDIO. Warm off-white workspace, deep teal/charcoal navigation rail, restrained mint accent, clear typography, roomy cards. Three functional views: 问答工作台, 文档资料库, 连接与设置. Main workspace: heading + honest model/local status; modes Agent / RAG / 本地检索; tool/retrieval config, real document stats; conversation and helpful starter prompts; source evidence panel or per-message source cards with readable original text; actual tool execution details. A header upload button opens real file picker. Settings explain local `.env`, never ask for API secrets in the browser. Empty/error/loading states, keyboard accessible forms/dialogs, mobile layout. All icons/assets local or inline. No npm/build process required for app UI.
+Chinese local single-user app, brand 知屿 / KNOWLEDGE STUDIO. Warm off-white workspace, deep teal/charcoal navigation rail, restrained mint accent, clear typography, roomy cards. Three functional views: 问答工作台, 文档资料库, 连接与设置. Main workspace: heading + honest model/local status; modes Agent / RAG / 本地检索; tool/retrieval config, real document stats; conversation and helpful starter prompts; source evidence panel or per-message source cards with readable original text; actual tool execution details. A header upload button opens real file picker. Settings explain local `.env` and never ask for API secrets; the only key input is the visitor's own key in the workbench's 回答模型 control (type=password, autocomplete off, kept in memory unless the visitor opts into `localStorage`). Empty/error/loading states, keyboard accessible forms/dialogs, mobile layout. All icons/assets local or inline. No npm/build process required for app UI.
