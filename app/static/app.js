@@ -1,5 +1,6 @@
 /* 知屿 · Vanilla, same-origin, no rendered model HTML. The only credential the page can
-   hold is a visitor's own provider key, kept in memory unless they tick 「记住」. */
+   hold is a visitor's own provider key, kept in memory unless they tick 「记住」. The
+   in-browser model runtime is a same-origin module, imported only when it is chosen. */
 (() => {
   'use strict';
 
@@ -21,9 +22,12 @@
     previewRequest: 0, previewController: null,
     confirmAction: null, confirmBusy: false,
     user: null, authRequired: true,
-    // Which model writes Agent/RAG answers: 'server', 'visitor' (own API key) or '' (none).
+    // Which model writes Agent/RAG answers: 'server', 'browser' (WebLLM in this tab),
+    // 'visitor' (own API key) or '' (none).
     answerModel: '', answerModelTouched: false,
     visitor: { provider: 'openai', apiKey: '', model: '', remember: false },
+    // phase: idle → loading → ready, or unsupported / failed. `support` is the WebGPU probe.
+    browser: { phase: 'idle', support: null, progress: 0, detail: '', error: '', engine: null, modelId: '', attempt: 0 },
   };
   const dialogTriggers = new Map();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -90,7 +94,7 @@
       : 'CHAT_PROVIDER=deepseek\nDEEPSEEK_API_KEY=your_api_key_here\nDEEPSEEK_BASE_URL=https://api.deepseek.com\nDEEPSEEK_MODEL=deepseek-flash';
   }
 
-  // ---- Answer model: the server's, or the visitor's own provider key ----
+  // ---- Answer model: the server's, one in this browser, or the visitor's own key ----
   // The one place a remembered key lives in this browser; removed when the box is
   // unticked, on sign-out, or when the server no longer offers the feature.
   const VISITOR_KEY_STORAGE = 'zhiyu.visitor-api-key';
@@ -112,10 +116,208 @@
       const provider = currentChatProvider();
       options.push({ value: 'server', label: `服务器模型 · ${provider.label} ${text(state.status.model) || provider.defaultModel}` });
     }
+    if (browserModel()) options.push({ value: 'browser', label: '开源模型 · 在浏览器运行' });
     if (visitorProviders().length) {
       options.push({ value: 'visitor', label: `使用我的 API Key · ${visitorProviders().map(item => item.label).join(' / ')}` });
     }
     return options;
+  }
+
+  // ---- The open model that runs in this tab (WebLLM over WebGPU) ----
+  function browserModel() {
+    const offered = state.status?.browser_model;
+    return offered && offered.enabled === true && typeof offered.model_id === 'string' && typeof offered.runtime === 'string' ? offered : null;
+  }
+  async function probeWebGPU() {
+    // navigator.gpu can exist without a usable adapter (no GPU, blocklisted driver).
+    if (!window.isSecureContext || !navigator.gpu) return { ok: false };
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      return adapter ? { ok: true, f16: adapter.features.has('shader-f16') } : { ok: false };
+    } catch { return { ok: false }; }
+  }
+  const webgpuAdvice = '请使用较新的桌面版 Chrome 或 Edge，并确认已开启硬件加速；或者改用其他回答模型、「本地检索」。';
+  function browserModelProblem() {
+    const browser = state.browser;
+    if (browser.support && !browser.support.ok) return `这个浏览器没有可用的 WebGPU，无法运行浏览器模型。${webgpuAdvice}`;
+    if (browser.phase === 'ready') return '';
+    if (browser.phase === 'loading') return '浏览器模型还在下载或加载，进度见「回答模型」，请稍候。';
+    return '请先在「回答模型」中点击「下载并加载模型」（首次约 1 GB）。';
+  }
+  function describeBrowserModelError(error) {
+    const name = text(error?.name);
+    const message = text(error?.message);
+    if (name === 'QuotaExceededError') return '浏览器的存储空间不足，无法缓存模型（约 1 GB）。请清理空间后重试。';
+    if (name === 'DeviceLostError' || /device was lost|out of memory/i.test(message)) return '显存不足或 GPU 设备丢失，模型没有加载成功。请关闭其他占用显卡的页面后重试。';
+    if (name === 'TypeError' && /fetch|network|import/i.test(message)) return '下载失败：无法取得运行时或模型文件（huggingface.co、raw.githubusercontent.com）。请检查网络后重试；已下载的部分会保留在浏览器缓存中。';
+    return `加载失败（${name || '未知错误'}）。请重试；如果反复失败，请改用其他回答模型。`;
+  }
+  function renderBrowserModel() {
+    const panel = byId('browser-model-panel');
+    const config = browserModel();
+    panel.hidden = state.answerModel !== 'browser' || !config;
+    if (panel.hidden) return;
+    const browser = state.browser;
+    const unsupported = Boolean(browser.support && !browser.support.ok);
+    const percent = Math.floor(browser.progress * 100);
+    const status = unsupported ? `无法使用：这个浏览器没有可用的 WebGPU。${webgpuAdvice}`
+      : browser.phase === 'ready' ? `已就绪 · ${browser.modelId}`
+      : browser.phase === 'loading' ? `正在下载并加载 · ${percent}%`
+      : browser.phase === 'failed' ? browser.error
+      : `尚未加载 · ${text(config.label)}`;
+    assign('browser-model-status', status);
+    byId('browser-model-status').classList.toggle('is-error', unsupported || browser.phase === 'failed');
+    const track = byId('browser-model-progress');
+    track.hidden = browser.phase !== 'loading';
+    track.setAttribute('aria-valuenow', String(percent));
+    byId('browser-model-progress-bar').style.width = `${percent}%`;
+    // The runtime's own progress line (English) is shown as plain text for diagnosis.
+    const detail = byId('browser-model-detail');
+    detail.hidden = browser.phase !== 'loading' || !browser.detail;
+    detail.textContent = browser.detail;
+    const load = byId('browser-model-load');
+    load.hidden = unsupported || browser.phase === 'loading' || browser.phase === 'ready';
+    load.textContent = browser.phase === 'failed' ? '重试' : '下载并加载模型';
+    $('.browser-model-actions', panel).hidden = unsupported;
+    byId('browser-model-cancel').hidden = browser.phase !== 'loading';
+    byId('browser-model-unload').hidden = browser.phase !== 'ready';
+    byId('browser-model-unload').disabled = Boolean(state.inFlight);
+  }
+  function browserModelChanged() {
+    renderBrowserModel();
+    renderMode();
+    updateComposer();
+  }
+  async function loadBrowserModel() {
+    const config = browserModel();
+    const browser = state.browser;
+    if (!config || browser.phase === 'loading' || browser.phase === 'ready') return;
+    const attempt = ++browser.attempt;
+    Object.assign(browser, { phase: 'loading', progress: 0, detail: '正在载入运行时…', error: '', engine: null });
+    hideComposerError();
+    browserModelChanged();
+    announce('开始下载并加载浏览器模型，首次约 1 GB。');
+    try {
+      browser.support = await probeWebGPU();
+      if (attempt !== browser.attempt) return;
+      if (!browser.support.ok) {
+        browser.phase = 'unsupported';
+        return;
+      }
+      // Same-origin module, fetched only now: other visitors never download it.
+      const runtime = await import(config.runtime);
+      if (attempt !== browser.attempt) return;
+      const engine = new runtime.MLCEngine({
+        initProgressCallback: report => {
+          if (attempt !== browser.attempt) return;
+          const progress = Number(report?.progress);
+          browser.progress = Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : browser.progress;
+          browser.detail = text(report?.text).slice(0, 300);
+          renderBrowserModel();
+        },
+      });
+      browser.engine = engine;
+      const modelId = browser.support.f16 || !text(config.fallback_model_id) ? config.model_id : config.fallback_model_id;
+      await engine.reload(modelId);
+      // reload() also returns normally when unload() aborted it, so check who is current.
+      if (attempt !== browser.attempt) return;
+      Object.assign(browser, { phase: 'ready', progress: 1, modelId });
+      announce('浏览器模型已就绪，可以用 RAG 提问。');
+    } catch (error) {
+      if (attempt !== browser.attempt) return;
+      if (/compatible GPU|WebGPU/i.test(text(error?.message)) && !/shader-f16/i.test(text(error?.message))) {
+        Object.assign(browser, { phase: 'unsupported', support: { ok: false }, engine: null });
+      } else {
+        Object.assign(browser, { phase: 'failed', engine: null, error: describeBrowserModelError(error) });
+      }
+    } finally {
+      if (attempt === browser.attempt) browserModelChanged();
+    }
+  }
+  function releaseBrowserModel(message) {
+    // Covers both "cancel the download" and "unload a ready model".
+    const browser = state.browser;
+    if (state.inFlight?.generating) return;
+    const engine = browser.engine;
+    browser.attempt++;
+    Object.assign(browser, { phase: 'idle', progress: 0, detail: '', error: '', engine: null, modelId: '' });
+    Promise.resolve().then(() => engine?.unload()).catch(() => {});
+    browserModelChanged();
+    announce(message);
+  }
+  // Mirrors the server's citation check for an answer the server never sees, using the
+  // wording it supplied with the prompt.
+  function finalizeBrowserAnswer(answer, retrieved, notes) {
+    const prompt = retrieved.browser_prompt;
+    const valid = new Set(Array.isArray(prompt.included_sources) ? prompt.included_sources : []);
+    const cited = new Set();
+    const warnings = retrieved.warnings.filter(warning => typeof warning === 'string').concat(notes);
+    let unknown = false;
+    let content = answer.trim().replace(/\[(S\d+)\]/g, (match, id) => {
+      if (valid.has(id)) { cited.add(id); return match; }
+      unknown = true;
+      return text(prompt.unverified_marker, '[来源未验证]');
+    });
+    if (!content) {
+      content = '浏览器模型没有生成可用的回答，请重试，或改用其他回答模型。';
+      warnings.push('模型返回了空文本。');
+    }
+    if (unknown) warnings.push(text(prompt.unknown_citation_warning));
+    if (!cited.size) warnings.push(text(prompt.uncited_warning));
+    return {
+      answer: content,
+      warnings: warnings.filter(Boolean),
+      sources: retrieved.sources.map(source => source && typeof source === 'object' ? { ...source, cited: cited.has(source.id) } : source),
+    };
+  }
+  async function generateInBrowser(turn, retrieved, requestState) {
+    const prompt = retrieved.browser_prompt;
+    const engine = state.browser.engine;
+    if (!engine || state.browser.phase !== 'ready') throw new Error('浏览器模型已被卸载，这次没有生成回答。请重新加载模型后再试。');
+    if (!Array.isArray(prompt.messages)) throw new Error('服务器返回的提示格式不完整，无法在浏览器中生成回答。');
+    requestState.generating = true;
+    requestState.stopGeneration = () => { requestState.stopped = true; engine.interruptGenerate(); };
+    turn.streamText = '';
+    renderTurn(turn);
+    announce('资料已检索完成，浏览器模型正在生成回答。');
+    let answer = '';
+    let finish = '';
+    let usage = null;
+    try {
+      const stream = await engine.chat.completions.create({
+        messages: prompt.messages.map(item => ({ role: text(item?.role), content: text(item?.content) })),
+        stream: true,
+        stream_options: { include_usage: true },
+        max_tokens: nonnegative(prompt.max_tokens, 640) || 640,
+        temperature: nonnegative(prompt.temperature, 0.2),
+      });
+      for await (const chunk of stream) {
+        const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
+        const delta = text(choice?.delta?.content);
+        if (delta) {
+          answer += delta;
+          turn.streamText = answer;
+          const live = byId(`turn-${turn.id}-stream`);
+          if (live) live.textContent = answer;
+        }
+        if (choice?.finish_reason) finish = text(choice.finish_reason);
+        if (chunk?.usage) usage = chunk.usage;
+      }
+    } catch (error) {
+      if (text(error?.name) === 'ContextWindowSizeExceededError') throw new Error('问题和资料超出了浏览器模型的上下文窗口，没有生成回答。请调小「返回片段数」或缩短问题后重试。');
+      throw new Error(`浏览器模型在生成时出错（${text(error?.name) || '未知错误'}）。可以重试；若反复出现，请卸载后重新加载模型。`);
+    } finally {
+      requestState.generating = false;
+      requestState.stopGeneration = null;
+      turn.streamText = undefined;
+    }
+    const notes = [];
+    if (requestState.stopped || finish === 'abort') notes.push('已手动停止生成，以下回答不完整。');
+    else if (finish === 'length') notes.push('回答达到了长度上限，可能没有写完。');
+    const result = finalizeBrowserAnswer(answer, retrieved, notes);
+    const tokens = usage && Number.isFinite(Number(usage.prompt_tokens)) && Number.isFinite(Number(usage.completion_tokens))
+      ? { input_tokens: Number(usage.prompt_tokens), output_tokens: Number(usage.completion_tokens) } : {};
+    return { ...retrieved, ...result, mode: 'rag', model: state.browser.modelId, usage: tokens, duration_ms: Date.now() - requestState.started, browser_prompt: null };
   }
   function forgetVisitorKey() {
     try { window.localStorage.removeItem(VISITOR_KEY_STORAGE); } catch { /* storage unavailable */ }
@@ -169,6 +371,7 @@
   // Why the selected answer model cannot be used right now; '' when it is ready.
   function answerModelProblem() {
     if (state.answerModel === 'server' && state.status?.model_configured) return '';
+    if (state.answerModel === 'browser') return browserModelProblem();
     if (state.answerModel === 'visitor') return visitorKeyProblem();
     const provider = currentChatProvider();
     return `服务器尚未配置 ${provider.keyEnv}（${provider.label}），此实例也没有开启其他回答模型。`;
@@ -177,9 +380,12 @@
     const options = answerModelOptions().map(option => option.value);
     const previous = state.answerModel;
     if (options.includes(previous)) return;
-    // The server's model when it has one; otherwise the visitor's own key. A choice the
-    // user made is only replaced when the server stops offering it, and never silently.
-    state.answerModel = options[0] || '';
+    // The server's model when it has one; otherwise the browser model if this browser
+    // can run it, then the visitor's own key. A choice the user made is only replaced
+    // when the server stops offering it, and never silently.
+    const runnable = options.filter(value => value !== 'browser' || state.browser.support?.ok);
+    state.answerModel = runnable[0] || options[0] || '';
+    if (!modeAvailable(state.mode)) state.mode = 'rag';
     if (state.answerModelTouched && previous) {
       toast(options.length ? '之前选择的回答模型已不可用，已改用列表中的第一项，请确认。' : '之前选择的回答模型已不可用；当前只能使用本地检索。', true);
     }
@@ -190,9 +396,15 @@
     state.answerModel = value;
     state.answerModelTouched = true;
     hideComposerError();
+    if (value === 'browser' && state.mode === 'agent') {
+      state.mode = 'rag';
+      state.modeTouched = true;
+      toast('浏览器模型只支持 RAG，已从 Agent 切换到 RAG。');
+    }
     renderAnswerModel();
     renderStatus();
     renderMode();
+    renderTools();
     updateComposer();
   }
   function renderAnswerModel() {
@@ -211,8 +423,10 @@
     });
     select.value = state.answerModel;
     select.disabled = Boolean(state.inFlight) || !options.length;
+    renderBrowserModel();
     const help = {
       server: '由服务器配置的模型生成回答，密钥只在服务器。',
+      browser: '服务器只检索资料，回答由你浏览器里的小模型生成；仅支持 RAG。',
       visitor: '由你自己的账户生成回答，Agent 与 RAG 都可用。',
     };
     assign('answer-model-help', help[state.answerModel] || (state.status
@@ -502,6 +716,11 @@
       const result = await api('/api/status');
       if (!result || typeof result.model_configured !== 'boolean' || !Array.isArray(result.retrieval_modes)) throw new Error('配置状态格式不完整，请确认服务版本后重试。');
       if (request !== state.statusRequest) return;
+      if (result.browser_model?.enabled === true && !state.browser.support) {
+        // Needed before choosing a default: the browser model is only preferred where it can run.
+        state.browser.support = await probeWebGPU();
+        if (request !== state.statusRequest) return;
+      }
       state.status = result;
       state.statusError = '';
       if (!visitorProviders().some(item => item.name === state.visitor.provider)) {
@@ -598,6 +817,8 @@
     assign('settings-visitor-keys', !status ? '尚未读取' : visitorProviders().length
       ? `已开启 · ${visitorProviders().map(item => item.label).join(' / ')} · 密钥不存服务器`
       : '此实例未开启');
+    assign('settings-browser-model', !status ? '尚未读取' : !browserModel() ? '此实例未开启'
+      : `已开启 · ${text(browserModel().label)} · ${state.browser.support?.ok ? '此浏览器支持 WebGPU' : '此浏览器没有可用的 WebGPU'}`);
     assign('model-env-example', status ? modelConfigExample(chatProvider) : '# 尚未读取当前提供方。请刷新配置状态，或查看下方切换说明。');
     assign('model-env-help', status
       ? `${state.statusError ? '当前读取失败，以下依据上次取得的提供方。' : ''}这是 ${chatProvider.label} 的公开默认配置示例，不是实际密钥或完整配置。实际回答模型以上方状态为准，.env 中可使用你有权访问的模型。${chatProvider.name === 'openai' ? 'Agent 工具由服务器通过 Responses API 调用。' : ''}`
@@ -680,8 +901,10 @@
     assign('retrieval-description', retrievalDescriptions[state.retrieval]);
   }
 
+  // The in-browser model only does fixed RAG; it cannot drive the Agent tool loop.
+  function modeAvailable(mode) { return !(mode === 'agent' && state.answerModel === 'browser'); }
   function setMode(mode, manual = true) {
-    if (!Object.hasOwn(labels, mode) || state.inFlight) return;
+    if (!Object.hasOwn(labels, mode) || state.inFlight || !modeAvailable(mode)) return;
     state.mode = mode;
     if (manual) state.modeTouched = true;
     hideComposerError();
@@ -696,17 +919,19 @@
       tab.classList.toggle('is-active', active);
       tab.setAttribute('aria-selected', String(active));
       tab.tabIndex = active ? 0 : -1;
-      tab.disabled = Boolean(state.inFlight);
+      tab.disabled = Boolean(state.inFlight) || !modeAvailable(tab.dataset.mode);
+      tab.classList.toggle('is-unavailable', !modeAvailable(tab.dataset.mode));
+      tab.title = modeAvailable(tab.dataset.mode) ? '' : '浏览器模型只支持 RAG';
     });
     byId('chat-panel').setAttribute('aria-labelledby', `mode-${state.mode}`);
     const vector = state.retrieval !== 'bm25';
     const descriptions = {
       agent: '让 Agent 按需调用工具，查找资料并给出带引用的回答。',
-      rag: '先检索相关资料，再由模型基于片段生成回答。',
+      rag: state.answerModel === 'browser' ? '服务器先检索相关资料，再由你浏览器里的小模型基于片段生成回答。' : '先检索相关资料，再由模型基于片段生成回答。',
       search: vector ? '检索资料原文，不调用语言模型；当前会使用 Embedding 服务。' : '直接检索文档原文，不调用语言模型。',
     };
     assign('mode-description', descriptions[state.mode]);
-    const captions = { server: '服务器模型', visitor: '使用我的 API Key' };
+    const captions = { server: '服务器模型', browser: '在浏览器生成', visitor: '使用我的 API Key' };
     assign('mode-caption', state.mode === 'search' ? (vector ? '使用向量服务' : '无需 API Key') : captions[state.answerModel] || '需要模型配置');
     const warning = byId('mode-warning');
     const problem = state.mode !== 'search' && state.status ? answerModelProblem() : '';
@@ -958,7 +1183,7 @@
     byId('retrieval').disabled = busy || !state.status;
     byId('top-k').disabled = busy;
     $$('[data-prompt]').forEach(element => { element.disabled = busy; });
-    $$('[data-mode]').forEach(element => { element.disabled = busy; });
+    $$('[data-mode]').forEach(element => { element.disabled = busy || !modeAvailable(element.dataset.mode); });
     $$('input[name="scope-mode"], #scope-list input').forEach(element => { element.disabled = busy; });
     byId('composer-scope').disabled = busy;
     byId('composer-retrieval').disabled = busy;
@@ -1006,6 +1231,13 @@
         renderVisitorKeyError(true);
         byId('visitor-api-key').focus();
       }
+      if (state.answerModel === 'browser' && !byId('browser-model-load').hidden) byId('browser-model-load').focus();
+      return;
+    }
+    const useBrowserModel = state.mode === 'rag' && state.answerModel === 'browser';
+    const questionLimit = Math.floor(nonnegative(browserModel()?.max_question_chars, 600)) || 600;
+    if (useBrowserModel && message.length > questionLimit) {
+      composerError(`浏览器模型的上下文很小，问题请控制在 ${questionLimit} 个字符以内。`);
       return;
     }
     if (state.documentsLoaded && !state.documents.length) {
@@ -1037,10 +1269,11 @@
     // The key rides only in the request body below. It is never part of `payload`, which
     // the turn keeps for rendering and retries.
     const provider = useVisitorKey ? visitorProvider() : null;
+    // With the browser model the server only retrieves ("retrieve"); the turn is still RAG.
     const body = useVisitorKey
       ? { ...payload, visitor_key: { provider: provider.name, api_key: state.visitor.apiKey, ...(state.visitor.model ? { model: state.visitor.model } : {}) } }
-      : payload;
-    const turn = { id: state.nextTurnId++, message, request: payload, modelSource: useVisitorKey ? `我的 ${provider.label} Key` : '', response: null, error: '', pending: true, element: null };
+      : useBrowserModel ? { ...payload, mode: 'retrieve' } : payload;
+    const turn = { id: state.nextTurnId++, message, request: payload, modelSource: useVisitorKey ? `我的 ${provider.label} Key` : useBrowserModel ? '浏览器模型' : '', browserGenerated: useBrowserModel, response: null, error: '', pending: true, element: null };
     const controller = new AbortController();
     const requestState = { turnId: turn.id, controller, started: Date.now(), timer: null };
     state.inFlight = requestState;
@@ -1057,8 +1290,13 @@
       if (elapsed) elapsed.textContent = `已等待 ${Math.floor((Date.now() - requestState.started) / 1000)} 秒`;
     }, 1000);
     try {
-      const response = await postJSON('/api/chat', body, { signal: controller.signal }, 180000);
+      let response = await postJSON('/api/chat', body, { signal: controller.signal }, 180000);
       if (!response || typeof response.answer !== 'string' || !Array.isArray(response.sources) || !Array.isArray(response.steps)) throw new Error('回答数据不完整，无法展示可信的结果。问题已保留，请重试。');
+      if (useBrowserModel) {
+        if (!Array.isArray(response.warnings)) response.warnings = [];
+        // Without evidence the server has already written the fixed "not enough" answer.
+        response = response.browser_prompt ? await generateInBrowser(turn, response, requestState) : { ...response, mode: 'rag' };
+      }
       turn.response = response;
       byId('question').value = '';
       resizeQuestion();
@@ -1102,6 +1340,24 @@
       header.append(duration);
     }
     element.append(question, header);
+    if (turn.pending && turn.streamText !== undefined) {
+      // Tokens from the browser model: plain text while streaming, then the normal
+      // answer path (citation links, warnings, sources) once it is complete.
+      const pending = node('div', 'request-progress');
+      const content = node('div');
+      content.append(node('strong', '', '浏览器模型正在生成…'), node('p', '', '在你的设备上运行，速度取决于显卡。小模型可能出错，请对照来源核对。'));
+      const elapsed = node('span', 'request-time', `已等待 ${Math.floor((Date.now() - (state.inFlight?.started || Date.now())) / 1000)} 秒`);
+      elapsed.id = `turn-${turn.id}-elapsed`;
+      content.append(elapsed, button('停止生成', 'text-button', () => {
+        if (state.inFlight?.turnId === turn.id) state.inFlight.stopGeneration?.();
+      }, 'stop'));
+      pending.append(node('span', 'spinner'), content);
+      const live = node('div', 'answer-text is-streaming', turn.streamText);
+      live.id = `turn-${turn.id}-stream`;
+      live.setAttribute('aria-hidden', 'true');
+      element.append(pending, live);
+      return;
+    }
     if (turn.pending) {
       const pending = node('div', 'request-progress');
       const content = node('div');
@@ -1150,6 +1406,11 @@
       disclaimer.append(icon('search'), node('span', '', turn.request.retrieval === 'bm25'
         ? '本地检索结果 · 未调用语言模型。以下是检索到的原文，不是模型生成的回答。'
         : '检索结果 · 未调用语言模型。当前检索使用了服务器配置的 Embedding 服务。'));
+      element.append(disclaimer);
+    }
+    if (turn.browserGenerated && response.model) {
+      const disclaimer = node('div', 'answer-disclaimer');
+      disclaimer.append(icon('info'), node('span', '', '由你浏览器里的开源小模型生成，服务器只做了检索。小模型可能答错或漏标来源，请对照下方片段核对。'));
       element.append(disclaimer);
     }
     const answer = node('div', 'answer-text');
@@ -1547,7 +1808,7 @@
     $$('[data-mode]').forEach(tab => {
       tab.addEventListener('click', () => setMode(tab.dataset.mode));
       tab.addEventListener('keydown', event => {
-        const tabs = $$('[data-mode]');
+        const tabs = $$('[data-mode]').filter(item => modeAvailable(item.dataset.mode));
         const index = tabs.indexOf(tab);
         let next;
         if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
@@ -1560,6 +1821,9 @@
       });
     });
     byId('answer-model').addEventListener('change', event => setAnswerModel(event.target.value));
+    byId('browser-model-load').addEventListener('click', loadBrowserModel);
+    byId('browser-model-cancel').addEventListener('click', () => releaseBrowserModel('已取消下载；已完成的部分保留在浏览器缓存中。'));
+    byId('browser-model-unload').addEventListener('click', () => releaseBrowserModel('已卸载浏览器模型并释放显存；缓存的模型文件仍在浏览器中。'));
     byId('visitor-provider').addEventListener('change', visitorProviderChanged);
     ['visitor-api-key', 'visitor-model'].forEach(id => byId(id).addEventListener('input', visitorFieldChanged));
     byId('visitor-remember').addEventListener('change', visitorFieldChanged);

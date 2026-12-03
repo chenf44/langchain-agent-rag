@@ -1248,3 +1248,16 @@ code { font-size: .95em; color: #7e9960; padding: 1px 4px; border-radius: 4px; b
   .mini-field input { font-size: 16px; min-height: 44px; }
   .mini-field > label { font-size: 13px; }
 }
+
+/* The open model that runs in the visitor's browser */
+.browser-model-panel { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; padding: 13px 12px 12px; border: 1px solid #e6ecdd; border-radius: 8px; background: #fafcf6; }
+.browser-model-status { font-size: 12px; font-weight: 500; line-height: 1.8; color: #4f663f; overflow-wrap: anywhere; }
+.browser-model-status.is-error { color: #8f5a42; font-weight: 400; }
+.progress-track { height: 6px; border-radius: 6px; background: #e3ead9; overflow: hidden; }
+.progress-track > span { display: block; width: 0; height: 100%; border-radius: 6px; background: #739556; transition: width .2s ease; }
+.browser-model-panel .field-help { margin-top: 0; }
+.browser-model-detail { overflow-wrap: anywhere; }
+.browser-model-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.browser-model-actions[hidden] { display: none; }
+.answer-text.is-streaming { white-space: pre-wrap; opacity: .85; }
+.mode-tabs button.is-unavailable { opacity: .45; cursor: not-allowed; }
