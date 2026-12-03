@@ -104,6 +104,9 @@ def parse_front_matter(block: str) -> dict | None:
         data = yaml.load(block, Loader=_NoAliasLoader)  # SafeLoader subclass, never unsafe
     except yaml.YAMLError:
         return None
+    except RecursionError:
+        # A few hundred nested brackets exhaust the parser's stack; not a mapping either.
+        return None
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -334,18 +337,19 @@ def reconstruct_content(chunks: list[dict], max_overlap: int = 0) -> str:
     return result
 
 
-def strip_heading_paths(chunks: list[dict]) -> tuple[list[dict], int]:
+def strip_heading_paths(chunks: list[dict]) -> tuple[list[dict], list[str]]:
     """Remove heading paths that an older chunker wrote into the chunk text itself.
 
     Later pieces of a long Markdown section used to be stored as `A \u203a B`, a blank
     line, then the piece. That first line is context, not document text, and it hides
     the splitter overlap behind it. It is recognised only when the previous chunk starts
-    with the same line or with the heading the path ends in. Returns copies of the
-    chunks and the number of prefixes removed.
+    with the same line or with the heading the path ends in. That is a guess: a body
+    paragraph that merely repeats the heading would be taken too, so the removed lines
+    are returned with the copies of the chunks for the caller to show.
     """
     ordered = sorted(chunks, key=lambda item: item["index"])
     result: list[dict] = []
-    removed = 0
+    removed: list[str] = []
     previous_path = ""
     previous_titles: set[str] = set()
     for chunk in ordered:
@@ -365,7 +369,7 @@ def strip_heading_paths(chunks: list[dict]) -> tuple[list[dict], int]:
                 or first.split(HEADING_PATH_SEPARATOR)[-1].strip() in previous_titles
             )
         ):
-            removed += 1
+            removed.append(first)
             # Every later piece of the section repeats this exact line.
             previous_path, previous_titles = first, set()
             result.append({**chunk, "text": rest})

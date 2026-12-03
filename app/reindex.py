@@ -27,6 +27,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from app.config import Settings
 from app.ingest import (
@@ -58,6 +59,9 @@ ORIGINAL_HINT = "提供原件（--originals）可无损重建"
 ORIGINAL_SUFFIXES = {".md", ".txt", ".pdf"}
 # Widening a page span tries this many separator positions on each side at most.
 _SPAN_CANDIDATES = 6
+# Notes quote stored text only this far, so one line stays one line.
+_QUOTE_CHARS = 40
+_QUOTED_LINES = 5
 
 # Version 0.3.0 found front matter with this pattern and read it line by line. Rows it
 # rebuilt can only be recognised by reading the block the way it did.
@@ -85,6 +89,13 @@ def _v030_front_matter(block: str) -> dict:
 
 class _Untouched(Exception):
     """Planning found no safe way to handle a document; the message is the reason."""
+
+
+_SAME_BLOCK_NOTE = (
+    "正文开头的 --- 块与已保存的元数据相同，现有片段也包含它：它可能是旧版强制重建混入的 "
+    "front matter，也可能是正文（文件里连续两个相同的块），无法区分；未作改动，"
+    "用 --originals 提供原件即可按原件处理"
+)
 
 
 @dataclass(frozen=True)
@@ -165,6 +176,28 @@ def _squeeze(text: str) -> str:
     return "".join(text.split())
 
 
+def _quote(text: str) -> str:
+    """The start of a text on one line, short enough for a note."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= _QUOTE_CHARS else flat[:_QUOTE_CHARS] + "…"
+
+
+def _heading_path_note(lines: list[str]) -> str:
+    """Name the lines taken for heading paths: the guess can be wrong, so show it."""
+    counts: dict[str, int] = {}
+    for line in lines:
+        counts[line] = counts.get(line, 0) + 1
+    shown = "、".join(
+        f"“{_quote(line)}”" + (f"（{count} 处）" if count > 1 else "")
+        for line, count in list(counts.items())[:_QUOTED_LINES]
+    )
+    more = f"（另有 {len(counts) - _QUOTED_LINES} 种未列出）" if len(counts) > _QUOTED_LINES else ""
+    return (
+        f"已去掉 {len(lines)} 个旧片段开头内嵌的标题路径：{shown}{more}"
+        "；若其中有正文里的独立一行，请提供原件"
+    )
+
+
 def _leading_block(text: str) -> tuple[str, int] | None:
     """(block text, end offset) of a `---` block at the very start, valid YAML or not."""
     match = FRONT_MATTER_RE.match(text) or _V030_FRONT_MATTER_RE.match(text)
@@ -196,10 +229,13 @@ def _stored_front_matter(doc: dict, notes: list[str]) -> tuple[dict, str, bool]:
     Returns (metadata, body, removed). The stored text of a current upload never starts
     with its front matter, but the earlier rebuild stored the stitched text with it. The
     block is judged by evidence, not by whether it is valid YAML today:
-    - the stored metadata is exactly this block parsed: a leftover, removed;
     - the stored chunks were cut without it: a leftover, removed;
-    - the stored chunks contain it and the metadata is something else: body text, kept.
-    Anything else is not safe to decide, and the document is left untouched.
+    - the stored chunks contain it and the metadata is something else: body text, kept;
+    - the stored chunks contain it and the metadata is exactly this block: either the
+      earlier forced rebuild put front matter into the chunks, or the file really has
+      the same block twice and the second one is body text. The rows look the same, so
+      the document is left untouched; an original file settles it.
+    Anything else is not safe to decide either, and the document is left untouched.
     """
     stored, content = doc["metadata"], doc["content"]
     block = _leading_block(content)
@@ -207,16 +243,13 @@ def _stored_front_matter(doc: dict, notes: list[str]) -> tuple[dict, str, bool]:
         return stored, content, False
     raw, end = block
     body = content[end:]
-    if _matches_metadata(raw, stored):
-        notes.append(
-            f"已移除旧版重建残留在正文开头的 front matter（{end} 字，与已保存的元数据一致）"
-        )
-        return stored, body, True
     in_chunks = _block_in_chunks(content, body, doc["chunks"])
-    if in_chunks is True:
-        notes.append("正文以 --- 块开头，现有片段也包含它，按正文保留")
-        return stored, content, False
     if in_chunks is False:
+        if _matches_metadata(raw, stored):
+            notes.append(
+                f"已移除旧版重建残留在正文开头的 front matter（{end} 字，与已保存的元数据一致）"
+            )
+            return stored, body, True
         if stored:
             notes.append(
                 f"已移除旧版重建残留在正文开头的 front matter（{end} 字；现有片段不含该块，"
@@ -230,22 +263,32 @@ def _stored_front_matter(doc: dict, notes: list[str]) -> tuple[dict, str, bool]:
         raise _Untouched(
             "正文开头的 --- 块不在现有片段中，也无法解析为元数据；未作改动，" + ORIGINAL_HINT
         )
-    raise _Untouched("无法判断正文开头的 --- 块是元数据残留还是正文；未作改动，" + ORIGINAL_HINT)
+    if in_chunks is None:
+        raise _Untouched(
+            "无法判断正文开头的 --- 块是元数据残留还是正文；未作改动，" + ORIGINAL_HINT
+        )
+    if _matches_metadata(raw, stored):
+        raise _Untouched(_SAME_BLOCK_NOTE)
+    notes.append("正文以 --- 块开头，现有片段也包含它，按正文保留")
+    return stored, content, False
 
 
 def _stitched_front_matter(text: str, stored: dict, notes: list[str]) -> tuple[dict, str]:
     """Front matter of Markdown stitched from chunks, treated as an upload would treat it."""
     if not stored:
         metadata, body = extract_front_matter(text)
-        if body is text and FRONT_MATTER_RE.match(text):
+        if body is not text:
+            # Said even when the block is empty or holds only keys the summary hides.
+            notes.append(f"片段开头的 front matter（{len(text) - len(body)} 字）已移入元数据")
+        elif FRONT_MATTER_RE.match(text):
             notes.append("片段开头的 --- 块不是合法的 YAML 键值映射，按正文保留")
         return metadata, body
     block = _leading_block(text)
     if block is None:
         return stored, text
     if _matches_metadata(block[0], stored):
-        notes.append("已移除片段开头与已保存元数据一致的 front matter")
-        return stored, text[block[1] :]
+        # The chunks contain the block by construction; see `_stored_front_matter`.
+        raise _Untouched(_SAME_BLOCK_NOTE)
     notes.append("片段以 --- 块开头，但与已保存的元数据不一致，按正文保留")
     return stored, text
 
@@ -291,10 +334,21 @@ def _fit_spans(
     return fitted
 
 
-def _resolve(
-    doc: dict, settings: Settings, original: bytes | None, notes: list[str]
-) -> tuple[dict, str, list[PageSpan], str, tuple[int, int] | None]:
-    """(metadata, text, page spans, origin, stitch sizes) from the best available source."""
+class _Resolved(NamedTuple):
+    """The text a document is rebuilt from, and what that text is based on."""
+
+    metadata: dict
+    content: str
+    pages: list[PageSpan]
+    origin: str
+    # "original": a supplied file with the stored digest; "stored": the text already in
+    # the library; "stitched": joined from the stored chunks.
+    basis: str
+    stitched: tuple[int, int] | None = None
+
+
+def _resolve(doc: dict, settings: Settings, original: bytes | None, notes: list[str]) -> _Resolved:
+    """Metadata, text and page spans from the best available source."""
     kind, chunks, source = doc["type"], doc["chunks"], doc["source"]
     metadata, content = doc["metadata"], doc["content"]
 
@@ -306,21 +360,24 @@ def _resolve(
         else:
             if parsed.kind == kind:
                 notes.append("已按原件重建")
-                return parsed.metadata, parsed.content, parsed.pages, "extracted", None
+                return _Resolved(
+                    parsed.metadata, parsed.content, parsed.pages, "extracted", "original"
+                )
             notes.append("原件类型与库内记录不一致，改用库内保存的文本")
 
     if content.strip() and source is not None:
         if kind == "pdf" and not source["pages"]:
             notes.append("该 PDF 没有页码记录（可能已在旧版重建中丢失）；" + ORIGINAL_HINT)
-        return metadata, content, source["pages"], source["origin"], None
+        return _Resolved(metadata, content, source["pages"], source["origin"], "stored")
 
     if content.strip():
         # Stored text from before source records existed.
         if kind == "md":
             metadata, content, removed = _stored_front_matter(doc, notes)
-            return metadata, content, [], "reconstructed" if removed else "legacy", None
+            origin = "reconstructed" if removed else "legacy"
+            return _Resolved(metadata, content, [], origin, "stored")
         if kind != "pdf":
-            return metadata, content, [], "legacy", None
+            return _Resolved(metadata, content, [], "legacy", "stored")
         paged = [chunk["page"] is not None for chunk in chunks]
         if chunks and all(paged):
             spans = locate_pages(content, chunks)
@@ -328,18 +385,19 @@ def _resolve(
                 raise _Untouched(
                     "无法从现有片段确定各页在全文中的位置；为保留页码未作改动，" + ORIGINAL_HINT
                 )
-            return metadata, content, _fit_spans(content, spans, chunks, settings), "legacy", None
+            pages = _fit_spans(content, spans, chunks, settings)
+            return _Resolved(metadata, content, pages, "legacy", "stored")
         if any(paged):
             raise _Untouched("片段页码不完整；未作改动，" + ORIGINAL_HINT)
         notes.append("该 PDF 没有页码记录（可能已在旧版重建中丢失）；" + ORIGINAL_HINT)
-        return metadata, content, [], "legacy", None
+        return _Resolved(metadata, content, [], "legacy", "stored")
 
     # No stored text: stitch it from the chunks, page by page.
     stored_chars = sum(len(chunk["text"]) for chunk in chunks)
     if kind == "md":
         chunks, paths = strip_heading_paths(chunks)
         if paths:
-            notes.append(f"已去掉 {paths} 个旧片段开头内嵌的标题路径")
+            notes.append(_heading_path_note(paths))
     segments = reconstruct_segments(chunks)
     if not segments:
         raise _Untouched("没有保存全文，现有片段也没有文字；未作改动，" + ORIGINAL_HINT)
@@ -354,7 +412,23 @@ def _resolve(
             metadata, text = _stitched_front_matter(text, metadata, notes)
         segments = [(None, text)]
     content, pages = join_segments(segments)
-    return metadata, content, pages, "reconstructed", (stored_chars, len(content))
+    sizes = (stored_chars, len(content))
+    return _Resolved(metadata, content, pages, "reconstructed", "stitched", sizes)
+
+
+def _uncovered_chunks(doc: dict, removed: set[str], content: str) -> list[dict]:
+    """Removed chunks whose text, ignoring whitespace, does not occur in `content`."""
+    if not removed:
+        return []
+    chunks = doc["chunks"]
+    if doc["type"] == "md":
+        chunks, _ = strip_heading_paths(chunks)  # an inline heading path is not body text
+    squeezed = _squeeze(content)
+    return [
+        chunk
+        for chunk in sorted(chunks, key=lambda item: item["index"])
+        if chunk["id"] in removed and _squeeze(chunk["text"]) not in squeezed
+    ]
 
 
 def _untouched(doc: dict, notes: list[str]) -> DocumentPlan:
@@ -382,7 +456,7 @@ def plan_document(doc: dict, settings: Settings, original: bytes | None = None) 
     """Plan one entry of `KnowledgeStore.reindex_snapshot()`. Pure: reads and writes nothing."""
     notes: list[str] = []
     try:
-        metadata, content, pages, origin, stitched = _resolve(doc, settings, original, notes)
+        metadata, content, pages, origin, basis, stitched = _resolve(doc, settings, original, notes)
         target = (
             chunk_segments(doc["type"], split_segments(content, pages), settings)
             if content.strip()
@@ -414,6 +488,22 @@ def plan_document(doc: dict, settings: Settings, original: bytes | None = None) 
             kept += 1
             moved = moved or old["index"] != chunk["index"] or old["page"] != chunk["page"]
     removed = [chunk["id"] for queue in available.values() for chunk in queue]
+    if basis == "stored":
+        # The text is what the library already stores. It is only trusted to replace a
+        # chunk whose words it contains; a chunk it does not cover may be the only copy.
+        uncovered = _uncovered_chunks(doc, set(removed), content)
+        if uncovered:
+            # Notes about changes that are now not made would mislead; keep only why an
+            # original was not used.
+            return _untouched(
+                doc,
+                [
+                    *(note for note in notes if note.startswith("原件")),
+                    f"有 {len(uncovered)} 个现有片段的文字不在保存的全文中"
+                    f"（如片段 {uncovered[0]['index'] + 1}：“{_quote(uncovered[0]['text'])}”），"
+                    "重建会丢掉这些文字；未作改动，" + ORIGINAL_HINT,
+                ],
+            )
     chunks_changed = bool(removed) or moved or kept != len(target)
     metadata_changed = metadata != doc["metadata"]
     content_changed = content != doc["content"]
@@ -454,6 +544,18 @@ def _read_original(doc: dict, originals: Mapping[str, Path]) -> bytes | None:
     return data if hashlib.sha256(data).hexdigest() == doc["digest"] else None
 
 
+def _plan_safely(doc: dict, settings: Settings, originals: Mapping[str, Path]) -> DocumentPlan:
+    """Plan one document; whatever goes wrong with it must not stop the others.
+
+    Planning writes nothing, so a document whose plan raised is simply left as it is.
+    Only the exception type is reported: its message may quote the document.
+    """
+    try:
+        return plan_document(doc, settings, _read_original(doc, originals))
+    except Exception as exc:
+        return _untouched(doc, [f"规划时发生内部错误（{type(exc).__name__}）；未作改动"])
+
+
 def plan_reindex(
     store: KnowledgeStore,
     settings: Settings,
@@ -470,9 +572,7 @@ def plan_reindex(
     return ReindexPlan(
         version=snapshot["version"],
         total_documents=len(documents),
-        documents=[
-            plan_document(doc, settings, _read_original(doc, originals or {})) for doc in selected
-        ],
+        documents=[_plan_safely(doc, settings, originals or {}) for doc in selected],
     )
 
 

@@ -9,10 +9,18 @@ Every run plans every document and writes only what differs, so running it again
 no-op: no backup, no new chunk ids, no dropped vectors. `--force` is kept for older
 instructions and has no extra effect.
 
+`--dry-run` never opens the library for writing: it copies the database into a private
+temporary directory (removed afterwards), lets the usual start-up migration run on that
+copy and plans there. The database file stays byte for byte as it was; only when it is
+in WAL mode may SQLite create its `-wal`/`-shm` files beside it, as for any reader. A
+real run opens the database as the server does, so on a file from an older version the
+additive start-up migration (new columns and tables, WAL mode) runs before the backup.
+
 Before the first write a verified backup of the whole database is written to
-`<DATA_DIR>/backups/`. All changes of a run are one transaction. The server may keep
-running: if a document is uploaded or deleted in between, the run gives up without
-changing anything and can simply be started again.
+`<DATA_DIR>/backups/`. All changes of a run are one transaction; if it fails, nothing is
+changed and the backup of that run is removed again. The server may keep running: if a
+document is uploaded or deleted in between, the run gives up without changing anything
+and can simply be started again.
 
 Files in `--originals` directories (not searched recursively) are matched to stored
 documents by SHA-256, never by name; the bundled sample directory is always searched.
@@ -24,18 +32,24 @@ or at least one document was left untouched (each is listed with the reason).
 import argparse
 import sqlite3
 import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from app.config import Settings
 from app.ingest import DocumentError
 from app.reindex import ORIGIN_LABELS, STATUS_LABELS, apply_plan, find_originals, plan_reindex
-from app.store import KnowledgeStore
+from app.store import DATABASE_NAME, KnowledgeStore, copy_for_reading
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="按当前规则重建知屿资料库的索引")
     parser.add_argument(
-        "--dry-run", action="store_true", help="只显示将要进行的改动，不备份、不写入"
+        "--dry-run",
+        action="store_true",
+        help="只显示将要进行的改动：在系统临时目录里的一份私有副本上规划（用后删除），"
+        "不备份，也不写入资料库文件",
     )
     parser.add_argument(
         "--originals",
@@ -66,6 +80,25 @@ def _document_line(plan) -> str:
     return " | ".join(parts)
 
 
+@contextmanager
+def open_store(settings: Settings, *, dry_run: bool) -> Iterator[KnowledgeStore]:
+    """The library itself, or for a dry run a private copy that is thrown away.
+
+    Opening a store migrates an older file (new columns and tables, WAL mode). A preview
+    must not do that to the real database, so it gets a copy made through a read-only
+    connection and the migration runs on the copy; the plan is the one a real run makes.
+    """
+    if not dry_run:
+        yield KnowledgeStore(settings.data_dir, settings.max_documents, settings.max_total_chunks)
+        return
+    source = settings.data_dir / DATABASE_NAME
+    if not source.is_file():
+        raise DocumentError(f"资料库不存在：{source}")
+    with tempfile.TemporaryDirectory(prefix="zhiyu-reindex-") as folder:
+        copy_for_reading(source, Path(folder) / DATABASE_NAME)
+        yield KnowledgeStore(Path(folder), settings.max_documents, settings.max_total_chunks)
+
+
 def run(argv: list[str] | None = None, settings: Settings | None = None) -> int:
     args = build_parser().parse_args(argv)
     settings = settings or Settings()
@@ -74,13 +107,14 @@ def run(argv: list[str] | None = None, settings: Settings | None = None) -> int:
             print(f"原件目录不存在：{directory}", file=sys.stderr)
             return 1
     try:
-        store = KnowledgeStore(settings.data_dir, settings.max_documents, settings.max_total_chunks)
         directories = [*args.originals]
         if settings.sample_dir.is_dir():
             directories.append(settings.sample_dir)
-        plan = plan_reindex(store, settings, originals=find_originals(directories, settings))
-        # Write before reporting, so a failed run never prints documents as updated.
-        info = None if args.dry_run else apply_plan(store, plan)
+        database = settings.data_dir / DATABASE_NAME
+        with open_store(settings, dry_run=args.dry_run) as store:
+            plan = plan_reindex(store, settings, originals=find_originals(directories, settings))
+            # Write before reporting, so a failed run never prints documents as updated.
+            info = None if args.dry_run else apply_plan(store, plan)
         counts = {status: 0 for status in STATUS_LABELS}
         for item in plan.documents:
             counts[item.status] += 1
@@ -114,8 +148,8 @@ def run(argv: list[str] | None = None, settings: Settings | None = None) -> int:
                 f"{info.chunks} 个片段 / {info.embeddings} 条向量）"
             )
             print(
-                f"恢复方法：停止服务后用该文件替换 {store.path}，并删除同目录下的 "
-                f"{store.path.name}-wal 与 {store.path.name}-shm；"
+                f"恢复方法：停止服务后用该文件替换 {database}，并删除同目录下的 "
+                f"{DATABASE_NAME}-wal 与 {DATABASE_NAME}-shm；"
                 "账号、密码与登录状态也会回到备份时刻"
             )
         if any(item.added for item in plan.changed):

@@ -19,6 +19,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+import app.reindex as reindex_module
 import app.store as store_module
 from app.auth import AuthStore
 from app.config import PROJECT_ROOT, Settings
@@ -31,6 +32,7 @@ from app.ingest import (
     join_segments,
     locate_pages,
     parse_document,
+    parse_front_matter,
     reconstruct_content,
     split_markdown_sections,
     split_segments,
@@ -392,7 +394,7 @@ def test_strip_heading_paths_only_removes_real_paths():
         {"index": 5, "text": "无关的一行\n\n正文。", "section": ""},
     ]
     stripped, removed = strip_heading_paths(chunks)
-    assert removed == 2
+    assert removed == ["手册 › 差旅 ##", "手册 › 差旅 ##"]
     assert [chunk["text"] for chunk in stripped] == [
         "## 差旅 ##\n\n第一段。",
         "第二段。",
@@ -456,18 +458,31 @@ def test_leftover_front_matter_is_removed_from_content_without_touching_chunks(s
     assert state(store) == after
 
 
-def test_front_matter_an_old_forced_rebuild_put_into_chunks_is_removed(small, store):
-    doc = add(store, small, "left.md", LEGACY_BODY)
+def test_front_matter_in_the_chunks_needs_the_original_to_be_removed(small, store, tmp_path):
+    # What the earlier forced rebuild left: the front matter as chunk 0, metadata equal to
+    # it. A file with the same block twice looks exactly like this, so nothing is guessed.
+    doc = add(store, small, "left.md", FRONT + LEGACY_BODY)
     with_front = chunk_markdown(FRONT + LEGACY_BODY, small)
     assert with_front[0][1].startswith("---")
     legacy_rows(store, doc["id"], with_front, content=FRONT + LEGACY_BODY, metadata=LEGACY_META)
     cache_all(store)
+    before = state(store)
     old = {chunk["text"]: chunk["id"] for chunk in store.chunks()}
 
     summary = reindex_all(store, small)["documents"][0]
 
+    assert summary["status"] == "untouched"
+    assert any("无法区分" in note and "--originals" in note for note in summary["notes"])
+    assert state(store) == before
+
+    (tmp_path / "originals").mkdir()
+    (tmp_path / "originals" / "left.md").write_text(FRONT + LEGACY_BODY, encoding="utf-8")
+    summary = reindex_all(store, small, originals=find_originals([tmp_path / "originals"], small))[
+        "documents"
+    ][0]
+
     chunks = store.chunks([doc["id"]])
-    assert summary["removed"] == 1 and summary["added"] == 0
+    assert (summary["origin"], summary["removed"], summary["added"]) == ("extracted", 1, 0)
     assert [chunk["index"] for chunk in chunks] == list(range(len(chunks)))
     assert all(not chunk["text"].startswith("---") for chunk in chunks)
     assert all(old[chunk["text"]] == chunk["id"] for chunk in chunks)
@@ -596,8 +611,10 @@ def test_only_the_chunk_that_differs_is_replaced(small, store):
     chunks = store.chunks([doc["id"]])
     assert len(chunks) > 3
     victim = chunks[2]
+    # Cut differently, as another splitter would: still text of the document, not the chunk
+    # the current rules produce. (Text the stored content lacks is a different case.)
     with store.connect() as conn:
-        conn.execute("UPDATE chunks SET text=? WHERE id=?", ("被改动过的片段", victim["id"]))
+        conn.execute("UPDATE chunks SET text=? WHERE id=?", (victim["text"][:-7], victim["id"]))
     cache_all(store)
 
     summary = reindex_all(store, small)["documents"][0]
@@ -635,17 +652,35 @@ def test_old_chunks_with_inline_paths_are_rebuilt_from_stored_text(tmp_path):
 def test_a_record_whose_text_changed_behind_it_is_not_trusted(small, store):
     doc = add(store, small, "note.md", "# 标题\n\n原来的正文。")
     assert store.text_origin(doc["id"]) == "extracted"
+    extended = "# 标题\n\n原来的正文。\n\n## 补充\n\n后来加进全文的一段。"
     with store.connect() as conn:
-        conn.execute(
-            "UPDATE documents SET content=? WHERE id=?", ("# 标题\n\n改过的正文。", doc["id"])
-        )
+        conn.execute("UPDATE documents SET content=? WHERE id=?", (extended, doc["id"]))
 
     assert store.text_origin(doc["id"]) == "legacy"
     summary = reindex_all(store, small)["documents"][0]
 
     assert (summary["status"], summary["origin"]) == ("changed", "legacy")
-    assert [chunk["text"] for chunk in store.chunks()] == ["# 标题\n\n改过的正文。"]
+    assert (summary["kept"], summary["added"], summary["removed"]) == (1, 1, 0)
+    assert [chunk["text"] for chunk in store.chunks()] == [
+        "# 标题\n\n原来的正文。",
+        "## 补充\n\n后来加进全文的一段。",
+    ]
     assert source_row(store, doc["id"]) == ("legacy", [])
+
+
+def test_text_replaced_behind_a_record_does_not_cost_the_chunks_their_words(small, store):
+    doc = add(store, small, "note.md", "# 标题\n\n原来的正文。")
+    with store.connect() as conn:
+        conn.execute(
+            "UPDATE documents SET content=? WHERE id=?", ("# 标题\n\n改过的正文。", doc["id"])
+        )
+    before = state(store)
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    assert summary["status"] == "untouched"
+    assert any("原来的正文" in note for note in summary["notes"])
+    assert state(store) == before and store.text_origin(doc["id"]) == "legacy"
 
 
 def test_replace_index_drops_the_source_record(small, store):
@@ -1035,14 +1070,14 @@ def test_write_failure_in_the_middle_rolls_everything_back(small, store, monkeyp
 
     monkeypatch.setattr(KnowledgeStore, "_write_source", staticmethod(failing))
 
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(DocumentError, match="disk I/O error.*备份已删除") as raised:
         reindex_all(store, small)
 
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
     assert len(calls) == 2
     assert state(store) == before
-    (backup,) = (small.data_dir / "backups").iterdir()
-    with closing(sqlite3.connect(backup)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 2
+    # The database is as it was, so the backup of this run would protect nothing.
+    assert list((small.data_dir / "backups").iterdir()) == []
 
 
 def test_library_changed_after_planning_aborts_before_the_backup(small, store):
@@ -1521,3 +1556,418 @@ def test_backup_directory_is_not_world_readable_even_with_a_loose_umask(small, s
         os.umask(previous)
     assert stat.S_IMODE(info.path.stat().st_mode) == 0o600
     assert stat.S_IMODE(info.path.parent.stat().st_mode) == 0o700
+
+
+# ---- findings of the independent review -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name,chunk,content",
+    [
+        ("stale.txt", "THIS TEXT EXISTS ONLY IN A CHUNK", "completely different stored content\n"),
+        (
+            "stale.md",
+            "# X\n\nTHIS TEXT EXISTS ONLY IN A CHUNK",
+            "# X\n\ncompletely different stored content\n",
+        ),
+    ],
+)
+def test_chunk_text_missing_from_the_stored_text_is_never_dropped(
+    small, store, name, chunk, content
+):
+    doc = add(store, small, name, "placeholder for " + name)
+    legacy_rows(store, doc["id"], [chunk], content=content)
+    cache_all(store)
+    before = state(store)
+
+    for _ in range(2):
+        summary = reindex_all(store, small)["documents"][0]
+        assert summary["status"] == "untouched"
+        assert any("THIS TEXT EXISTS ONLY IN A CHUNK" in note for note in summary["notes"])
+        assert state(store) == before
+    assert not (small.data_dir / "backups").exists()
+
+
+def test_chunk_changed_behind_a_valid_record_is_not_dropped_either(small, store):
+    doc = add(store, small, "handbook.md", HANDBOOK)
+    with store.connect() as conn:
+        conn.execute("UPDATE chunks SET text='只存在于片段里的一句话' WHERE position=1")
+    before = state(store)
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    assert summary["status"] == "untouched"
+    assert any("只存在于片段里的一句话" in note for note in summary["notes"])
+    assert state(store) == before
+    assert store.text_origin(doc["id"]) == "extracted"
+
+
+def test_uncovered_chunk_note_quotes_only_the_start_of_the_text(small, store):
+    doc = add(store, small, "long.txt", "placeholder")
+    legacy_rows(store, doc["id"], ["孤立的片段\n第二行" + "很长" * 200], content="别的内容\n")
+
+    (note,) = reindex_all(store, small)["documents"][0]["notes"]
+
+    assert "孤立的片段 第二行" in note and len(note) < 160
+
+
+def test_deeply_nested_front_matter_is_kept_as_text_not_a_crash(client):
+    block = "k: " + "[" * 400
+    assert parse_front_matter(block) is None
+    text = f"---\n{block}\n---\n# 标题\n\n正文。"
+
+    response = client.post(
+        "/api/documents", files={"file": ("deep.md", text.encode(), "text/plain")}
+    )
+
+    assert response.status_code == 200
+    detail = client.get(f"/api/documents/{response.json()['document']['id']}").json()
+    assert detail["document"]["metadata"] == {}
+    assert detail["chunks"][0]["text"].startswith("---\nk: [[[")
+
+
+def test_leftover_block_the_parser_cannot_even_read_does_not_abort_the_run(small, store, capsys):
+    good = legacy_md(store, small)
+    deep = "---\nk: " + "[" * 400 + "\n---\n"
+    bad = leftover(store, small, deep, {}, name="deep.md")
+    bad_rows = [row for row in state(store)["chunks"] if row[1] == bad["id"]]
+
+    assert run([], small) == 1
+
+    output = capsys.readouterr()
+    assert "更新 1 篇，无变化 0 篇，未处理 1 篇" in output.out
+    assert "有 1 篇文档未处理：deep.md" in output.err
+    assert store.raw_document(good["id"])["metadata"] == LEGACY_META
+    assert [row for row in state(store)["chunks"] if row[1] == bad["id"]] == bad_rows
+    assert store.raw_document(bad["id"])["content"].startswith("---\nk: [[[")
+
+
+def test_an_unexpected_error_while_planning_one_document_spares_the_rest(
+    small, store, capsys, monkeypatch
+):
+    good = legacy_md(store, small)
+    bad = add(store, small, "bad.md", "# 坏文档\n\nTRIGGER 正文。")
+    forget_source(store, bad["id"])
+    original = reindex_module.chunk_segments
+
+    def exploding(kind, segments, settings):
+        if any("TRIGGER" in text for _, text in segments):
+            raise RuntimeError("secret detail from inside")
+        return original(kind, segments, settings)
+
+    monkeypatch.setattr(reindex_module, "chunk_segments", exploding)
+
+    for arguments in (["--dry-run"], []):
+        assert run(arguments, small) == 1
+        output = capsys.readouterr()
+        assert "bad.md: 未处理" in output.out and "RuntimeError" in output.out
+        assert "secret detail" not in output.out + output.err
+    assert store.raw_document(good["id"])["metadata"] == LEGACY_META
+    assert source_row(store, bad["id"]) is None
+    assert [chunk["text"] for chunk in store.chunks([bad["id"]])] == ["# 坏文档\n\nTRIGGER 正文。"]
+
+
+@pytest.mark.parametrize("closing_line", ["---\n", "---suffix line\n"])
+def test_block_equal_to_the_metadata_that_the_chunks_contain_is_not_deleted(
+    small, store, tmp_path, closing_line
+):
+    # A file with two identical front matter blocks: the second one is body text.
+    body = "---\ntitle: A\n" + closing_line + "body text here\n"
+    original = "---\ntitle: A\n---\n" + body
+    doc = add(store, small, "twice.md", original)
+    assert store.raw_document(doc["id"])["content"] == body
+    forget_source(store)
+    cache_all(store)
+    before = state(store)
+
+    for _ in range(2):
+        summary = reindex_all(store, small)["documents"][0]
+        assert summary["status"] == "untouched"
+        assert any("可能是正文" in note and "--originals" in note for note in summary["notes"])
+        assert state(store) == before
+
+    (tmp_path / "originals").mkdir()
+    (tmp_path / "originals" / "the file.md").write_text(original, encoding="utf-8")
+    resolved = reindex_all(store, small, originals=find_originals([tmp_path / "originals"], small))[
+        "documents"
+    ][0]
+
+    after = state(store)
+    assert (resolved["status"], resolved["origin"]) == ("changed", "extracted")
+    assert store.raw_document(doc["id"])["content"] == body
+    assert after["chunks"] == before["chunks"] and after["embeddings"] == before["embeddings"]
+
+
+@pytest.mark.parametrize(
+    "front,metadata",
+    [
+        (FRONT, LEGACY_META),
+        ("---\n---\n", {}),
+        ("---\n_private: 1\n---\n", {"_private": 1}),
+    ],
+)
+def test_front_matter_moved_out_of_stitched_text_is_always_reported(small, store, front, metadata):
+    doc = legacy_md(store, small, text=front + LEGACY_BODY)
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    assert summary["metadata"] == metadata
+    assert any(f"front matter（{len(front)} 字）已移入元数据" in note for note in summary["notes"])
+    assert store.raw_document(doc["id"])["content"] == LEGACY_BODY
+
+
+def test_removed_heading_path_lines_are_shown_so_a_wrong_guess_can_be_seen(small, store):
+    doc = add(store, small, "guess.md", "placeholder")
+    legacy_rows(
+        store,
+        doc["id"],
+        ["# 概述\n\n本章介绍背景。", "概述\n\n这一行“概述”是正文里的独立段落，不是标题路径。"],
+    )
+
+    summary = reindex_all(store, small, dry_run=True)["documents"][0]
+
+    assert any("已去掉 1 个" in note and "“概述”" in note for note in summary["notes"])
+
+
+def test_removed_heading_path_lines_are_listed_but_bounded():
+    chunks = []
+    for number in range(8):
+        title = f"第{number}节" + "很长的标题" * 30
+        chunks.append({"index": 2 * number, "text": f"## {title}\n\n正文。", "section": ""})
+        chunks.append({"index": 2 * number + 1, "text": f"手册 › {title}\n\n续。", "section": ""})
+
+    stripped, lines = strip_heading_paths(chunks)
+    note = reindex_module._heading_path_note(lines)
+
+    assert len(lines) == 8 and lines[0].startswith("手册 › 第0节")
+    assert [chunk["text"] for chunk in stripped][1::2] == ["续。"] * 8
+    assert "已去掉 8 个" in note and "第0节" in note and "第7节" not in note
+    assert "另有 3 种未列出" in note and len(note) < 500
+    assert reindex_module._heading_path_note(["A › B"] * 4 + ["C"]).count("A › B") == 1
+    assert "“A › B”（4 处）、“C”；" in reindex_module._heading_path_note(["A › B"] * 4 + ["C"])
+
+
+def test_backup_is_removed_when_the_write_after_it_fails(small, store, capsys, monkeypatch):
+    legacy_md(store, small)
+    before = state(store)
+
+    def failing(conn, *args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(KnowledgeStore, "_write_source", staticmethod(failing))
+
+    assert run([], small) == 1
+
+    error = capsys.readouterr().err
+    assert "操作未完成" in error and "备份已删除" in error and "disk I/O error" in error
+    assert state(store) == before
+    assert list((small.data_dir / "backups").iterdir()) == []
+
+
+def test_stale_partial_backups_are_cleaned_up_and_finished_ones_kept(small, store):
+    legacy_md(store, small)
+    folder = small.data_dir / "backups"
+    folder.mkdir(mode=0o700)
+    for name in (
+        "knowledge-20250101-000000.sqlite3.partial",
+        "knowledge-20250101-000000.sqlite3.partial-journal",
+    ):
+        (folder / name).write_bytes(b"left by a killed run")
+    finished = folder / "knowledge-20250101-000000.sqlite3"
+    finished.write_bytes(b"an earlier backup")
+
+    info = reindex_all(store, small)["backup"]
+
+    assert sorted(path.name for path in folder.iterdir()) == sorted([finished.name, info.path.name])
+    assert finished.read_bytes() == b"an earlier backup"
+
+
+def test_backup_directory_entry_is_flushed_to_disk(small, store, monkeypatch):
+    legacy_md(store, small)
+    synced = []
+    monkeypatch.setattr(store_module, "_sync_directory", synced.append)
+
+    info = reindex_all(store, small)["backup"]
+
+    assert synced == [info.path.parent]
+
+
+def test_cli_dry_run_leaves_a_database_from_before_the_upgrade_byte_identical(small, capsys):
+    small.data_dir.mkdir(parents=True)
+    path = small.data_dir / "knowledge.sqlite3"
+    oldest_database(path, small)
+    raw = path.read_bytes()
+
+    assert run(["--dry-run"], small) == 0
+
+    preview = capsys.readouterr().out
+    assert "预览，未写入" in preview and "更新 3 篇，无变化 0 篇，未处理 0 篇" in preview
+    assert path.read_bytes() == raw
+    assert [item.name for item in small.data_dir.iterdir()] == ["knowledge.sqlite3"]
+
+    assert run([], small) == 0
+    applied = capsys.readouterr().out
+    # The preview was computed on a copy that went through the same start-up migration.
+    assert [line for line in preview.splitlines() if line.startswith("  ")] == [
+        line for line in applied.splitlines() if line.startswith("  ")
+    ]
+
+
+def test_cli_dry_run_without_a_database_creates_nothing(small, capsys):
+    assert run(["--dry-run"], small) == 1
+    assert "资料库不存在" in capsys.readouterr().err
+    assert not small.data_dir.exists()
+
+
+def test_rebuild_that_changes_chunks_or_metadata_bumps_the_index_version_once(small, store):
+    legacy_md(store, small)
+    version = store.index_version()
+    reindex_all(store, small)
+    assert store.index_version() == version + 1
+
+    leftover(store, small, FRONT, {})  # metadata moves out of the content; chunks stay
+    version = store.index_version()
+    summary = by_name(reindex_all(store, small))["left.md"]
+    assert (summary["added"], summary["removed"]) == (0, 0) and summary["metadata"] == LEGACY_META
+    assert store.index_version() == version + 1
+
+
+def test_a_running_retriever_sees_the_rebuilt_chunks(small, store):
+    doc = legacy_md(store, small)
+    retriever = Retriever(store, small)
+
+    async def search():
+        return {item["id"] for item in await retriever.search("old chunk text", top_k=8)}
+
+    before = asyncio.run(search())
+    reindex_all(store, small)
+    after = asyncio.run(search())
+
+    assert before and after and not before & after
+    assert after <= {chunk["id"] for chunk in store.chunks([doc["id"]])}
+
+
+def test_kept_chunks_get_their_page_numbers_back(small, store):
+    doc = add(store, small, "three.pdf", make_pdf(SMALL_PDF))
+    cache_all(store)
+    ids = [chunk["id"] for chunk in store.chunks([doc["id"]])]
+    with store.connect() as conn:
+        conn.execute("UPDATE chunks SET page=NULL")
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    chunks = store.chunks([doc["id"]])
+    assert (summary["status"], summary["kept"], summary["added"]) == ("changed", 3, 0)
+    assert [(chunk["id"], chunk["page"]) for chunk in chunks] == list(
+        zip(ids, [1, 2, 3], strict=True)
+    )
+    assert vector_ids(store) == set(ids)
+
+
+def test_page_span_is_widened_when_only_that_reproduces_the_stored_chunks(small, store):
+    # The page text starts with a blank line; chunking it without that line cuts elsewhere.
+    lines = [f"row {i} " + "word " * 8 + "end" for i in range(4)]
+    data = make_pdf([[" ", *lines], ["tail page"]])
+    doc = add(store, small, "padded.pdf", data)
+    parsed = parse_document("padded.pdf", data, small)
+    trimmed = locate_pages(parsed.content, parsed.chunks)
+    rechunked = [
+        text
+        for _, start, end in trimmed
+        for _, text in chunk_plain(parsed.content[start:end], small)
+    ]
+    assert rechunked != [chunk["text"] for chunk in parsed.chunks]  # the case that needs widening
+    forget_source(store)
+    cache_all(store)
+    before = state(store)
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    after = state(store)
+    assert (summary["status"], summary["added"], summary["removed"]) == ("changed", 0, 0)
+    assert after["chunks"] == before["chunks"] and after["embeddings"] == before["embeddings"]
+    assert source_row(store, doc["id"])[1][0][:2] == (1, 0)
+
+
+def test_backup_that_fails_the_integrity_check_is_rejected(small, store, monkeypatch):
+    legacy_md(store, small)
+    before = state(store)
+    original = store_module._copy_database
+    readable = []
+
+    def corrupting(source, target):
+        original(source, target)
+        # Two b-trees sharing one root page: every table still reads, the file is not sound.
+        with closing(sqlite3.connect(target)) as copy:
+            copy.executescript(
+                """CREATE TABLE extra(a); CREATE INDEX extra_a ON extra(a);
+                   INSERT INTO extra VALUES (1), (2); PRAGMA writable_schema=ON;
+                   UPDATE sqlite_master SET rootpage=(SELECT rootpage FROM sqlite_master
+                       WHERE name='extra') WHERE name='extra_a';"""
+            )
+        with closing(sqlite3.connect(target)) as copy:
+            readable.extend(
+                copy.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                for table in ("documents", "chunks", "embeddings")
+            )
+
+    monkeypatch.setattr(store_module, "_copy_database", corrupting)
+
+    with pytest.raises(DocumentError, match="备份未能创建或校验失败"):
+        reindex_all(store, small)
+
+    assert readable == [1, 1, 0]  # the counts alone would have accepted this copy
+    assert state(store) == before
+    assert list((small.data_dir / "backups").iterdir()) == []
+
+
+def test_interrupt_during_the_write_also_removes_the_backup(small, store, monkeypatch):
+    legacy_md(store, small)
+    before = state(store)
+
+    def interrupted(conn, *args):
+        assert len(list((small.data_dir / "backups").iterdir())) == 1  # taken before writing
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(KnowledgeStore, "_write_source", staticmethod(interrupted))
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        reindex_all(store, small)
+
+    assert any("backup of this run was removed" in note for note in raised.value.__notes__)
+    assert state(store) == before
+    assert list((small.data_dir / "backups").iterdir()) == []
+
+
+def test_block_equal_to_the_metadata_with_no_chunks_to_judge_by_is_left_alone(small, store):
+    doc = add(store, small, "orphan.md", "placeholder")
+    legacy_rows(
+        store, doc["id"], [], content="---\ntitle: A\n---\n# H\n\nbody\n", metadata={"title": "A"}
+    )
+    before = state(store)
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    assert summary["status"] == "untouched"
+    assert any("无法判断" in note for note in summary["notes"])
+    assert state(store) == before
+
+
+def test_untouched_document_does_not_report_changes_that_were_not_made(small, store):
+    # A leftover whose block would be removed, but one chunk has words the text lacks.
+    doc = add(store, small, "mixed.md", "placeholder")
+    body = "# H\n\nbody text\n"
+    legacy_rows(
+        store,
+        doc["id"],
+        ["# H\n\nbody text", "ONLY HERE"],
+        content="---\ntitle: A\n---\n" + body,
+        metadata={"title": "A"},
+    )
+    before = state(store)
+
+    summary = reindex_all(store, small)["documents"][0]
+
+    assert summary["status"] == "untouched" and len(summary["notes"]) == 1
+    assert "ONLY HERE" in summary["notes"][0] and "已移除" not in summary["notes"][0]
+    assert state(store) == before

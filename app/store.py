@@ -28,6 +28,8 @@ TEXT_ORIGINS = ("extracted", "legacy", "reconstructed")
 CAPACITY_MESSAGE = "已达到本地知识库容量限制，请删除不再需要的资料后重试"
 LIBRARY_CHANGED_MESSAGE = "资料库在重建期间发生了变化，本次未做任何修改；请重新运行"
 BACKUP_FAILED_MESSAGE = "备份未能创建或校验失败，本次未做任何修改"
+BACKUP_REMOVED_MESSAGE = "资料库保持原样，本次运行生成的备份已删除（它与当前资料库完全相同）"
+DATABASE_NAME = "knowledge.sqlite3"
 
 
 class BackupInfo(NamedTuple):
@@ -79,6 +81,37 @@ def _copy_database(source: Path, target: Path) -> None:
             raise sqlite3.OperationalError(f"backup stayed in journal mode {mode}")
 
 
+def copy_for_reading(source: Path, target: Path) -> None:
+    """Copy a database to `target` without writing to the source file.
+
+    The source is opened read-only, so no start-up migration and no journal-mode change
+    can reach it. If it is in WAL mode SQLite may still create its `-wal` and `-shm`
+    files next to it, as for any reader; the database file itself is not written.
+    """
+    os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    with (
+        closing(
+            sqlite3.connect(f"file:{quote(str(source))}?mode=ro", uri=True, timeout=15)
+        ) as origin,
+        closing(sqlite3.connect(target)) as copy,
+    ):
+        origin.backup(copy)
+
+
+def _sync_directory(directory: Path) -> None:
+    """Flush a directory entry (a rename or an unlink) to disk, where the platform allows."""
+    try:
+        descriptor = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return  # e.g. Windows cannot open a directory; the rename itself still happened
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
 def _verify_backup(path: Path) -> tuple[int, int, int]:
     """Open the copy read-only, check it, and count documents, chunks and vectors."""
     with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)) as conn:
@@ -102,7 +135,7 @@ def _bump_index_version(conn: sqlite3.Connection) -> None:
 class KnowledgeStore:
     def __init__(self, data_dir: Path, max_documents: int = 500, max_chunks: int = 10_000):
         data_dir.mkdir(parents=True, exist_ok=True)
-        self.path = data_dir / "knowledge.sqlite3"
+        self.path = data_dir / DATABASE_NAME
         self.max_documents = max_documents
         self.max_chunks = max_chunks
         self.lock = threading.RLock()
@@ -623,62 +656,83 @@ class KnowledgeStore:
             growth = sum(len(rows) - len(plan.removed) for plan, rows in prepared)
             if growth > 0 and total + growth > self.max_chunks:
                 raise DocumentError(CAPACITY_MESSAGE)
-            info = self.backup(expected_documents=expected_documents) if backup else None
-            bump = False
-            for plan, rows in prepared:
-                if plan.chunks_changed:
-                    conn.executemany(
-                        "DELETE FROM chunks WHERE id=?", [(chunk_id,) for chunk_id in plan.removed]
-                    )
-                    # Free UNIQUE(document_id, position) before kept chunks take new positions.
-                    conn.execute(
-                        "UPDATE chunks SET position = -position - 1 WHERE document_id=?",
-                        (plan.document_id,),
-                    )
-                    kept = [
-                        (chunk["index"], chunk["page"], chunk["id"], plan.document_id)
-                        for chunk in plan.chunks
-                        if chunk["id"] is not None
-                    ]
-                    if kept:
-                        moved = conn.executemany(
-                            "UPDATE chunks SET position=?, page=? WHERE id=? AND document_id=?",
-                            kept,
-                        ).rowcount
-                        if moved != len(kept):
-                            raise DocumentError(LIBRARY_CHANGED_MESSAGE)
-                    conn.executemany(
-                        "INSERT INTO chunks(id, document_id, position, text, page, terms, section)"
-                        " VALUES (?,?,?,?,?,?,?)",
-                        rows,
-                    )
-                    left = conn.execute(
-                        "SELECT COUNT(*) FROM chunks WHERE document_id=? AND position < 0",
-                        (plan.document_id,),
-                    ).fetchone()[0]
-                    if left:
-                        raise DocumentError(LIBRARY_CHANGED_MESSAGE)
-                for column, changed, value in (
-                    (
-                        "metadata",
-                        plan.metadata_changed,
-                        json.dumps(plan.metadata, ensure_ascii=False),
-                    ),
-                    ("content", plan.content_changed, plan.content),
-                ):
-                    if changed:
-                        conn.execute(
-                            f"UPDATE documents SET {column}=? WHERE id=?", (value, plan.document_id)
-                        )
-                if not conn.execute(
-                    "SELECT 1 FROM documents WHERE id=?", (plan.document_id,)
-                ).fetchone():
-                    raise DocumentError(LIBRARY_CHANGED_MESSAGE)
-                self._write_source(conn, plan.document_id, plan.origin, plan.content, plan.pages)
-                bump = bump or plan.chunks_changed or plan.metadata_changed
-            if bump:
-                _bump_index_version(conn)
+            info = self._backup(expected_documents) if backup else None
+            try:
+                self._write_plans(conn, prepared)
+                conn.commit()
+            except BaseException as exc:
+                if info is None or not conn.in_transaction:
+                    raise
+                # Nothing was committed. Undo it; with the database provably as it was,
+                # the backup of this run protects nothing and would only look like a
+                # restore point, so it goes too.
+                conn.rollback()
+                info.path.unlink(missing_ok=True)
+                _sync_directory(info.path.parent)
+                if isinstance(exc, DocumentError):
+                    raise DocumentError(f"{exc}；{BACKUP_REMOVED_MESSAGE}") from exc
+                if isinstance(exc, sqlite3.Error | OSError):
+                    raise DocumentError(f"写入失败（{exc}）；{BACKUP_REMOVED_MESSAGE}") from exc
+                exc.add_note("re-index: nothing was written and the backup of this run was removed")
+                raise
         return info
+
+    def _write_plans(self, conn: sqlite3.Connection, prepared: list) -> None:
+        """The writes of `apply_reindex`, inside its transaction."""
+        bump = False
+        for plan, rows in prepared:
+            if plan.chunks_changed:
+                conn.executemany(
+                    "DELETE FROM chunks WHERE id=?", [(chunk_id,) for chunk_id in plan.removed]
+                )
+                # Free UNIQUE(document_id, position) before kept chunks take new positions.
+                conn.execute(
+                    "UPDATE chunks SET position = -position - 1 WHERE document_id=?",
+                    (plan.document_id,),
+                )
+                kept = [
+                    (chunk["index"], chunk["page"], chunk["id"], plan.document_id)
+                    for chunk in plan.chunks
+                    if chunk["id"] is not None
+                ]
+                if kept:
+                    moved = conn.executemany(
+                        "UPDATE chunks SET position=?, page=? WHERE id=? AND document_id=?",
+                        kept,
+                    ).rowcount
+                    if moved != len(kept):
+                        raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+                conn.executemany(
+                    "INSERT INTO chunks(id, document_id, position, text, page, terms, section)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    rows,
+                )
+                left = conn.execute(
+                    "SELECT COUNT(*) FROM chunks WHERE document_id=? AND position < 0",
+                    (plan.document_id,),
+                ).fetchone()[0]
+                if left:
+                    raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+            for column, changed, value in (
+                (
+                    "metadata",
+                    plan.metadata_changed,
+                    json.dumps(plan.metadata, ensure_ascii=False),
+                ),
+                ("content", plan.content_changed, plan.content),
+            ):
+                if changed:
+                    conn.execute(
+                        f"UPDATE documents SET {column}=? WHERE id=?", (value, plan.document_id)
+                    )
+            if not conn.execute(
+                "SELECT 1 FROM documents WHERE id=?", (plan.document_id,)
+            ).fetchone():
+                raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+            self._write_source(conn, plan.document_id, plan.origin, plan.content, plan.pages)
+            bump = bump or plan.chunks_changed or plan.metadata_changed
+        if bump:
+            _bump_index_version(conn)
 
     def backup(self, *, expected_documents: int | None = None) -> BackupInfo:
         """Write a verified copy of the whole database to `<data dir>/backups/`.
@@ -688,12 +742,25 @@ class KnowledgeStore:
         been converted to a single file, reopened read-only and checked, so a file with
         the final name is always a complete backup. Never pruned automatically. It holds
         the whole library including account password hashes, hence mode 0600.
+
+        Takes the database write lock for the duration, like a rebuild does, so two
+        backups never work in the directory at once.
         """
+        with self.lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._backup(expected_documents)
+
+    def _backup(self, expected_documents: int | None) -> BackupInfo:
+        """`backup` for a caller that already holds the database write lock."""
         directory = self.path.parent / "backups"
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         partial: Path | None = None
         try:
             directory.mkdir(mode=0o700, exist_ok=True)
+            # Whoever builds a backup holds the write lock we hold now, so any partial
+            # file still here was left by a run that was killed.
+            for stale in directory.glob("*.partial*"):
+                stale.unlink(missing_ok=True)
             for attempt in range(1, 1000):
                 suffix = "" if attempt == 1 else f"-{attempt}"
                 target = directory / f"knowledge-{stamp}{suffix}.sqlite3"
@@ -718,6 +785,7 @@ class KnowledgeStore:
             ):
                 raise sqlite3.DatabaseError("backup does not hold the expected documents")
             os.replace(partial, target)
+            _sync_directory(directory)
         except BaseException as exc:
             # Also on Ctrl-C: never leave something that could be mistaken for a backup.
             if partial is not None:
