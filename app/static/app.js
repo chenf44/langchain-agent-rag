@@ -1,4 +1,5 @@
-/* 知屿 · Vanilla, same-origin, no browser credentials and no rendered model HTML. */
+/* 知屿 · Vanilla, same-origin, no rendered model HTML. The only credential the page can
+   hold is a visitor's own provider key, kept in memory unless they tick 「记住」. */
 (() => {
   'use strict';
 
@@ -20,6 +21,9 @@
     previewRequest: 0, previewController: null,
     confirmAction: null, confirmBusy: false,
     user: null, authRequired: true,
+    // Which model writes Agent/RAG answers: 'server', 'visitor' (own API key) or '' (none).
+    answerModel: '', answerModelTouched: false,
+    visitor: { provider: 'openai', apiKey: '', model: '', remember: false },
   };
   const dialogTriggers = new Map();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -85,6 +89,168 @@
       ? 'CHAT_PROVIDER=openai\nOPENAI_API_KEY=your_api_key_here\nOPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=gpt-6.1-terra\nOPENAI_REASONING_EFFORT=low'
       : 'CHAT_PROVIDER=deepseek\nDEEPSEEK_API_KEY=your_api_key_here\nDEEPSEEK_BASE_URL=https://api.deepseek.com\nDEEPSEEK_MODEL=deepseek-flash';
   }
+
+  // ---- Answer model: the server's, or the visitor's own provider key ----
+  // The one place a remembered key lives in this browser; removed when the box is
+  // unticked, on sign-out, or when the server no longer offers the feature.
+  const VISITOR_KEY_STORAGE = 'zhiyu.visitor-api-key';
+  const visitorKeyPattern = /^[\x21-\x7e]{8,256}$/;
+  const visitorModelPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+  function visitorProviders() {
+    const offered = state.status?.visitor_keys;
+    if (!offered || offered.enabled !== true || !Array.isArray(offered.providers)) return [];
+    return offered.providers.filter(item => item && typeof item.name === 'string' && typeof item.label === 'string');
+  }
+  function visitorProvider() {
+    const providers = visitorProviders();
+    return providers.find(item => item.name === state.visitor.provider) || providers[0] || null;
+  }
+  function answerModelOptions() {
+    const options = [];
+    if (state.status?.model_configured) {
+      const provider = currentChatProvider();
+      options.push({ value: 'server', label: `服务器模型 · ${provider.label} ${text(state.status.model) || provider.defaultModel}` });
+    }
+    if (visitorProviders().length) {
+      options.push({ value: 'visitor', label: `使用我的 API Key · ${visitorProviders().map(item => item.label).join(' / ')}` });
+    }
+    return options;
+  }
+  function forgetVisitorKey() {
+    try { window.localStorage.removeItem(VISITOR_KEY_STORAGE); } catch { /* storage unavailable */ }
+  }
+  function persistVisitorKey() {
+    const visitor = state.visitor;
+    if (!visitor.remember || !visitor.apiKey) { forgetVisitorKey(); return; }
+    try {
+      window.localStorage.setItem(VISITOR_KEY_STORAGE, JSON.stringify({ provider: visitor.provider, api_key: visitor.apiKey, model: visitor.model }));
+    } catch {
+      visitor.remember = false;
+      toast('这个浏览器不允许保存，密钥只保留在本页内存中。', true);
+    }
+  }
+  function restoreVisitorKey() {
+    let saved;
+    try { saved = JSON.parse(window.localStorage.getItem(VISITOR_KEY_STORAGE) || 'null'); } catch { saved = null; }
+    if (!saved || typeof saved.provider !== 'string' || typeof saved.api_key !== 'string' || !visitorKeyPattern.test(saved.api_key)) {
+      if (saved !== null) forgetVisitorKey();
+      return;
+    }
+    state.visitor = { provider: saved.provider, apiKey: saved.api_key, model: visitorModelPattern.test(text(saved.model)) ? saved.model : '', remember: true };
+  }
+  function visitorKeyProblem() {
+    const provider = visitorProvider();
+    if (!provider) return '此实例没有开启「使用我的 API Key」。';
+    if (!state.visitor.apiKey) return `请先在「回答模型」中填写你的 ${provider.label} API Key。`;
+    if (!visitorKeyPattern.test(state.visitor.apiKey)) return 'API Key 格式不正确：应为 8–256 个不含空格的英文字符，请重新粘贴。';
+    if (state.visitor.model && !visitorModelPattern.test(state.visitor.model)) return '模型名称只能包含字母、数字和 . _ : -，最长 64 个字符；留空则使用默认模型。';
+    return '';
+  }
+  // Why the selected answer model cannot be used right now; '' when it is ready.
+  function answerModelProblem() {
+    if (state.answerModel === 'server' && state.status?.model_configured) return '';
+    if (state.answerModel === 'visitor') return visitorKeyProblem();
+    const provider = currentChatProvider();
+    return `服务器尚未配置 ${provider.keyEnv}（${provider.label}），此实例也没有开启其他回答模型。`;
+  }
+  function chooseAnswerModel() {
+    const options = answerModelOptions().map(option => option.value);
+    const previous = state.answerModel;
+    if (options.includes(previous)) return;
+    // The server's model when it has one; otherwise the visitor's own key. A choice the
+    // user made is only replaced when the server stops offering it, and never silently.
+    state.answerModel = options[0] || '';
+    if (state.answerModelTouched && previous) {
+      toast(options.length ? '之前选择的回答模型已不可用，已改用列表中的第一项，请确认。' : '之前选择的回答模型已不可用；当前只能使用本地检索。', true);
+    }
+    state.answerModelTouched = false;
+  }
+  function setAnswerModel(value) {
+    if (state.inFlight || !answerModelOptions().some(option => option.value === value)) return;
+    state.answerModel = value;
+    state.answerModelTouched = true;
+    hideComposerError();
+    renderAnswerModel();
+    renderMode();
+    updateComposer();
+  }
+  function renderAnswerModel() {
+    const select = byId('answer-model');
+    const options = answerModelOptions();
+    select.replaceChildren();
+    if (!options.length) {
+      const empty = node('option', '', state.status ? '未配置 · 仅本地检索可用' : '正在读取…');
+      empty.value = '';
+      select.append(empty);
+    }
+    options.forEach(item => {
+      const option = node('option', '', item.label);
+      option.value = item.value;
+      select.append(option);
+    });
+    select.value = state.answerModel;
+    select.disabled = Boolean(state.inFlight) || !options.length;
+    const help = {
+      server: '由服务器配置的模型生成回答，密钥只在服务器。',
+      visitor: '由你自己的账户生成回答，Agent 与 RAG 都可用。',
+    };
+    assign('answer-model-help', help[state.answerModel] || (state.status
+      ? 'Agent 与 RAG 需要回答模型；此实例目前只提供本地检索。'
+      : 'Agent 与 RAG 由这里选择的模型生成回答；本地检索不调用模型。'));
+    const form = byId('visitor-key-form');
+    const providers = visitorProviders();
+    form.hidden = state.answerModel !== 'visitor' || !providers.length;
+    if (form.hidden) return;
+    const provider = visitorProvider();
+    state.visitor.provider = provider.name;
+    const providerSelect = byId('visitor-provider');
+    providerSelect.replaceChildren();
+    providers.forEach(item => {
+      const option = node('option', '', item.label);
+      option.value = item.name;
+      providerSelect.append(option);
+    });
+    providerSelect.value = provider.name;
+    // Assign only when different so typing is never interrupted by a re-render.
+    const keyInput = byId('visitor-api-key');
+    if (keyInput.value !== state.visitor.apiKey) keyInput.value = state.visitor.apiKey;
+    keyInput.placeholder = `粘贴你自己的 ${provider.label} 密钥`;
+    const modelInput = byId('visitor-model');
+    if (modelInput.value !== state.visitor.model) modelInput.value = state.visitor.model;
+    modelInput.placeholder = text(provider.default_model) ? `留空使用 ${provider.default_model}` : '留空使用默认模型';
+    byId('visitor-remember').checked = state.visitor.remember;
+    [providerSelect, keyInput, modelInput, byId('visitor-remember')].forEach(element => { element.disabled = Boolean(state.inFlight); });
+    renderVisitorKeyError();
+  }
+  function renderVisitorKeyError(force = false) {
+    // Stay quiet while the field is still empty; complain about a malformed value at once.
+    const problem = state.answerModel === 'visitor' && (force || state.visitor.apiKey) ? visitorKeyProblem() : '';
+    const element = byId('visitor-key-error');
+    element.textContent = problem;
+    element.hidden = !problem;
+  }
+  function visitorFieldChanged() {
+    // Pasted keys often carry a trailing newline or space.
+    state.visitor.apiKey = byId('visitor-api-key').value.trim();
+    state.visitor.model = byId('visitor-model').value.trim();
+    state.visitor.remember = byId('visitor-remember').checked;
+    persistVisitorKey();
+    byId('visitor-remember').checked = state.visitor.remember;
+    hideComposerError();
+    renderVisitorKeyError();
+    renderMode();
+  }
+  function visitorProviderChanged() {
+    // A key belongs to one provider: never carry it over to the other one.
+    state.visitor = { ...state.visitor, provider: byId('visitor-provider').value, apiKey: '', model: '' };
+    persistVisitorKey();
+    hideComposerError();
+    renderAnswerModel();
+    renderMode();
+    byId('visitor-api-key').focus();
+  }
+
   function currentTools() {
     const supplied = Array.isArray(state.status?.tools) ? state.status.tools.filter(tool => tool && typeof tool.name === 'string') : [];
     const tools = supplied.some(tool => tool.name === requiredTool.name) ? supplied : [requiredTool, ...supplied];
@@ -213,9 +379,11 @@
   function signedIn(user) {
     // Never show one person's conversation to the next person who signs in on this browser.
     if (state.user && state.user.id !== user.id) {
+      forgetVisitorKey();
       window.location.reload();
       return;
     }
+    if (!state.user) restoreVisitorKey();
     state.user = user;
     document.body.classList.remove('is-booting', 'is-signed-out');
     document.body.classList.toggle('is-member', !isAdmin());
@@ -264,6 +432,7 @@
       toast(errorMessage(error), true);
       return;
     }
+    forgetVisitorKey();
     window.location.reload();
   }
 
@@ -313,6 +482,13 @@
       if (request !== state.statusRequest) return;
       state.status = result;
       state.statusError = '';
+      if (!visitorProviders().some(item => item.name === state.visitor.provider)) {
+        // Feature turned off, or the saved key belongs to a provider no longer offered:
+        // do not keep a secret nobody can manage, and never send it to another provider.
+        forgetVisitorKey();
+        state.visitor = { provider: visitorProviders()[0]?.name || 'openai', apiKey: '', model: '', remember: false };
+      }
+      chooseAnswerModel();
       if (!state.defaultModeChosen) {
         if (!state.modeTouched) state.mode = result.model_configured ? 'agent' : 'search';
         state.defaultModeChosen = true;
@@ -341,6 +517,7 @@
         byId('refresh-status').disabled = false;
         byId('refresh-status').removeAttribute('aria-busy');
         renderStatus();
+        renderAnswerModel();
         renderRetrieval();
         renderTools();
         renderMode();
@@ -378,6 +555,9 @@
     assign('settings-model-description', status ? `Agent 与 RAG 使用服务器选择的 ${chatProvider.label} 模型` : 'Agent 与 RAG 使用服务器选择的模型提供方');
     assign('settings-model', text(status?.model, '—'));
     assign('settings-key', state.statusError ? '本次读取失败，当前状态未知' : configured ? `${chatProvider.keyEnv} 已配置 · 密钥仅在服务器` : status ? `尚未配置 ${chatProvider.keyEnv}` : '状态未知');
+    assign('settings-visitor-keys', !status ? '尚未读取' : visitorProviders().length
+      ? `已开启 · ${visitorProviders().map(item => item.label).join(' / ')} · 密钥不存服务器`
+      : '此实例未开启');
     assign('model-env-example', status ? modelConfigExample(chatProvider) : '# 尚未读取当前提供方。请刷新配置状态，或查看下方切换说明。');
     assign('model-env-help', status
       ? `${state.statusError ? '当前读取失败，以下依据上次取得的提供方。' : ''}这是 ${chatProvider.label} 的公开默认配置示例，不是实际密钥或完整配置。实际回答模型以上方状态为准，.env 中可使用你有权访问的模型。${chatProvider.name === 'openai' ? 'Agent 工具由服务器通过 Responses API 调用。' : ''}`
@@ -486,14 +666,12 @@
       search: vector ? '检索资料原文，不调用语言模型；当前会使用 Embedding 服务。' : '直接检索文档原文，不调用语言模型。',
     };
     assign('mode-description', descriptions[state.mode]);
-    assign('mode-caption', state.mode === 'search' ? (vector ? '使用向量服务' : '无需 API Key') : '需要模型配置');
+    const captions = { server: '服务器模型', visitor: '使用我的 API Key' };
+    assign('mode-caption', state.mode === 'search' ? (vector ? '使用向量服务' : '无需 API Key') : captions[state.answerModel] || '需要模型配置');
     const warning = byId('mode-warning');
-    const needsModel = state.mode !== 'search' && state.status && !state.status.model_configured;
-    warning.hidden = !needsModel;
-    if (needsModel) {
-      const provider = currentChatProvider();
-      warning.textContent = `${labels[state.mode]} 当前使用 ${provider.label}，需要在服务器 .env 中配置 ${provider.keyEnv}。当前尚未配置，不会发起模型调用；可切换「本地检索」先查看原文。`;
-    }
+    const problem = state.mode !== 'search' && state.status ? answerModelProblem() : '';
+    warning.hidden = !problem;
+    if (problem) warning.textContent = `${labels[state.mode]} 需要回答模型：${problem}现在不会发起模型调用；可切换「本地检索」先查看原文。`;
     assign('tools-caption', state.mode === 'agent' ? '按需调用' : '仅 Agent 使用');
   }
 
@@ -781,9 +959,13 @@
       composerError(state.statusLoading ? '正在读取配置，请稍候再试。' : '尚未取得服务器配置。请点击上方「重新读取」，确认服务状态后再试。');
       return;
     }
-    if (state.mode !== 'search' && !state.status.model_configured) {
-      const provider = currentChatProvider();
-      composerError(`${labels[state.mode]} 当前使用 ${provider.label}，需要服务器端 ${provider.keyEnv}。当前没有配置，也没有发起模型请求。请到「连接与设置」了解配置方式，或切换「本地检索」。`);
+    const useVisitorKey = state.mode !== 'search' && state.answerModel === 'visitor';
+    if (state.mode !== 'search' && answerModelProblem()) {
+      composerError(`${labels[state.mode]} 需要回答模型：${answerModelProblem()}没有发起模型请求。也可以切换「本地检索」。`);
+      if (state.answerModel === 'visitor') {
+        renderVisitorKeyError(true);
+        byId('visitor-api-key').focus();
+      }
       return;
     }
     if (state.documentsLoaded && !state.documents.length) {
@@ -812,7 +994,13 @@
       document_ids: state.scope === 'selected' ? Array.from(state.selectedDocuments) : [],
       tools: Array.from(new Set([requiredTool.name, ...tools])), history,
     };
-    const turn = { id: state.nextTurnId++, message, request: payload, response: null, error: '', pending: true, element: null };
+    // The key rides only in the request body below. It is never part of `payload`, which
+    // the turn keeps for rendering and retries.
+    const provider = useVisitorKey ? visitorProvider() : null;
+    const body = useVisitorKey
+      ? { ...payload, visitor_key: { provider: provider.name, api_key: state.visitor.apiKey, ...(state.visitor.model ? { model: state.visitor.model } : {}) } }
+      : payload;
+    const turn = { id: state.nextTurnId++, message, request: payload, modelSource: useVisitorKey ? `我的 ${provider.label} Key` : '', response: null, error: '', pending: true, element: null };
     const controller = new AbortController();
     const requestState = { turnId: turn.id, controller, started: Date.now(), timer: null };
     state.inFlight = requestState;
@@ -820,6 +1008,7 @@
     state.turns.push(turn);
     renderTurn(turn);
     renderTools();
+    renderAnswerModel();
     updateComposer();
     scrollToTurn(turn);
     announce(state.mode === 'search' ? '正在向服务器请求真实检索结果。' : '请求已发出，正在等待模型和工具返回，可能需要一到两分钟。');
@@ -828,7 +1017,7 @@
       if (elapsed) elapsed.textContent = `已等待 ${Math.floor((Date.now() - requestState.started) / 1000)} 秒`;
     }, 1000);
     try {
-      const response = await postJSON('/api/chat', payload, { signal: controller.signal }, 180000);
+      const response = await postJSON('/api/chat', body, { signal: controller.signal }, 180000);
       if (!response || typeof response.answer !== 'string' || !Array.isArray(response.sources) || !Array.isArray(response.steps)) throw new Error('回答数据不完整，无法展示可信的结果。问题已保留，请重试。');
       turn.response = response;
       byId('question').value = '';
@@ -844,6 +1033,7 @@
       state.inFlight = null;
       renderTurn(turn);
       renderTools();
+      renderAnswerModel();
       updateComposer();
       scrollToTurn(turn);
       if (state.view === 'workspace' && !byId('question').disabled) byId('question').focus({ preventScroll: true });
@@ -964,7 +1154,7 @@
       element.append(node('p', 'source-note', '本轮没有返回可核对的来源。可换一种问法、扩大文档范围，或先导入相关资料。'));
     }
     const meta = node('div', 'turn-meta');
-    meta.append(node('span', '', turn.request.retrieval.toUpperCase()), node('span', '', responseMode === 'search' ? '未调用语言模型' : text(response.model, '服务器模型')));
+    meta.append(node('span', '', turn.request.retrieval.toUpperCase()), node('span', '', responseMode === 'search' ? '未调用语言模型' : [turn.modelSource, text(response.model, '服务器模型')].filter(Boolean).join(' · ')));
     if (response.usage && Number.isFinite(Number(response.usage.input_tokens)) && Number.isFinite(Number(response.usage.output_tokens))) {
       meta.append(node('span', '', `输入 ${pluralCount(response.usage.input_tokens)} / 输出 ${pluralCount(response.usage.output_tokens)} tokens`));
     }
@@ -1328,6 +1518,10 @@
         if (!state.inFlight) { setMode(tabs[next].dataset.mode); tabs[next].focus(); }
       });
     });
+    byId('answer-model').addEventListener('change', event => setAnswerModel(event.target.value));
+    byId('visitor-provider').addEventListener('change', visitorProviderChanged);
+    ['visitor-api-key', 'visitor-model'].forEach(id => byId(id).addEventListener('input', visitorFieldChanged));
+    byId('visitor-remember').addEventListener('change', visitorFieldChanged);
     byId('retrieval').addEventListener('change', event => setRetrieval(event.target.value));
     byId('top-k').addEventListener('input', event => assign('top-k-output', event.target.value));
     $$('input[name="scope-mode"]').forEach(input => input.addEventListener('change', () => {
@@ -1434,6 +1628,7 @@
 
   bindEvents();
   showView(window.location.hash.slice(1), { updateHash: false, focus: false });
+  renderAnswerModel();
   renderMode();
   renderTools();
   renderScope();

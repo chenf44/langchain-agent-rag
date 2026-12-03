@@ -1,7 +1,8 @@
 """Real-browser smoke test against a running local server; no paid model calls.
 
 uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
-Requires installed Google Chrome; or change --channel after installing Playwright browsers.
+Requires installed Google Chrome; or change --channel after installing Playwright browsers,
+or point --executable-path at a Chromium binary.
 Uploads and then deletes ONLY its own randomly named test document.
 """
 
@@ -20,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--channel", default="chrome")
+    parser.add_argument("--executable-path", help="Use this browser binary instead of a channel")
     parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "docs" / "images")
     args = parser.parse_args()
     if not args.url.startswith(("http://127.0.0.1:", "http://localhost:")):
@@ -40,7 +42,12 @@ def main():
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel=args.channel, headless=True)
+            launch = (
+                {"executable_path": args.executable_path}
+                if args.executable_path
+                else {"channel": args.channel}
+            )
+            browser = playwright.chromium.launch(headless=True, **launch)
             page = browser.new_page(
                 viewport={"width": 1440, "height": 1024},
                 device_scale_factor=1,
@@ -90,8 +97,11 @@ def main():
             page.locator("#mode-agent").click()
             page.locator("#question").fill("这条请求不应调用真实模型")
             page.locator("#send-button").click()
+            # With visitor keys allowed the page asks for the visitor's own key instead.
             expect(page.locator("#composer-error")).to_contain_text(
-                before.get("api_key_env", "DEEPSEEK_API_KEY")
+                "API Key"
+                if before.get("visitor_keys", {}).get("enabled")
+                else before.get("api_key_env", "DEEPSEEK_API_KEY")
             )
             assert len(successful_chat_payloads) == calls_before
             expect(page.locator("#question")).to_have_value("这条请求不应调用真实模型")
