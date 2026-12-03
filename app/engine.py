@@ -17,11 +17,17 @@ from langchain_deepseek import ChatDeepSeek
 from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphRecursionError
 from langsmith import tracing_context
-from pydantic import Field
+from pydantic import Field, SecretStr
 
+from app.answer_models import (
+    VISITOR_PROVIDERS,
+    VisitorModelError,
+    visitor_default_model,
+    visitor_failure_kind,
+)
 from app.config import Settings
 from app.retrieval import Retriever
-from app.schemas import ChatRequest, ChatResponse, Source, Step
+from app.schemas import ChatRequest, ChatResponse, Source, Step, VisitorKey
 from app.store import KnowledgeStore
 
 SYSTEM_PROMPT = """你是知屿，一个有证据意识的中文知识库助手。
@@ -66,8 +72,15 @@ class UsageCollector(BaseCallbackHandler):
     run_inline = True
     raise_error = True
 
-    def __init__(self, usage: dict[str, int]):
+    def __init__(self, usage: dict[str, int], failures: list[BaseException] | None = None):
         self.usage = usage
+        self.failures = failures
+
+    def on_llm_error(self, error, **kwargs):
+        # Remembers which exceptions came from the chat model itself, so a failure of
+        # the embedding service is never reported as a problem with a visitor's key.
+        if self.failures is not None:
+            self.failures.append(error)
 
     def on_llm_end(self, response, **kwargs):
         if not response.generations or not response.generations[0]:
@@ -91,9 +104,16 @@ class UsageCollector(BaseCallbackHandler):
             raise IncompleteModelResponse(message)
 
 
-async def invoke_model(model: BaseChatModel, messages: list, usage: dict[str, int]) -> AIMessage:
+async def invoke_model(
+    model: BaseChatModel,
+    messages: list,
+    usage: dict[str, int],
+    failures: list[BaseException] | None = None,
+) -> AIMessage:
     try:
-        return await model.ainvoke(messages, config={"callbacks": [UsageCollector(usage)]})
+        return await model.ainvoke(
+            messages, config={"callbacks": [UsageCollector(usage, failures)]}
+        )
     except ValueError as exc:
         # ChatOpenAI maps an HTTP-200 Responses error object to ValueError.
         raise ModelServiceError("模型服务返回了错误或无法解析的响应，请检查模型权限后重试") from exc
@@ -107,16 +127,45 @@ def incomplete_answer(exc: IncompleteModelResponse, evidence: "RunEvidence") -> 
 
 
 def build_model(settings: Settings) -> BaseChatModel:
-    if settings.chat_provider == "openai":
+    openai = settings.chat_provider == "openai"
+    return _provider_model(
+        settings,
+        settings.chat_provider,
+        settings.chat_api_key,
+        settings.chat_model,
+        settings.openai_base_url if openai else settings.deepseek_base_url,
+    )
+
+
+def build_visitor_model(settings: Settings, visitor: VisitorKey) -> BaseChatModel:
+    """A model for one request with the visitor's key; the object is never cached.
+
+    Only the key and (validated) model name come from the request. The endpoint is the
+    provider's fixed official one, and budgets, timeouts and reasoning options are the
+    server's, exactly as for the server's own model.
+    """
+    return _provider_model(
+        settings,
+        visitor.provider,
+        visitor.api_key,
+        visitor.model or visitor_default_model(settings, visitor.provider),
+        VISITOR_PROVIDERS[visitor.provider].base_url,
+    )
+
+
+def _provider_model(
+    settings: Settings, provider: str, api_key: SecretStr, model: str, base_url: str
+) -> BaseChatModel:
+    if provider == "openai":
         # Current OpenAI tool calling uses Responses. Explicit endpoint/key prevent
         # accidental inheritance of a third-party OPENAI_API_BASE or other key.
         options = {}
         if settings.openai_reasoning_effort != "auto":
             options["reasoning"] = {"effort": settings.openai_reasoning_effort}
         return ChatOpenAI(
-            model=settings.openai_model,
-            api_key=settings.openai_api_key,
-            base_url=settings.openai_base_url,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
             use_responses_api=True,
             use_previous_response_id=False,
             store=False,
@@ -127,9 +176,9 @@ def build_model(settings: Settings) -> BaseChatModel:
             **options,
         )
     return ChatDeepSeek(
-        model=settings.deepseek_model,
-        api_key=settings.deepseek_api_key,
-        api_base=settings.deepseek_base_url,
+        model=model,
+        api_key=api_key,
+        api_base=base_url,
         temperature=0.1,
         max_tokens=1800,
         timeout=settings.model_timeout,
@@ -328,14 +377,34 @@ class ChatEngine:
     async def answer(self, request: ChatRequest) -> ChatResponse:
         # This local app never exports traces, even if a parent shell enables LangSmith.
         with tracing_context(enabled=False):
-            return await self._answer(request)
+            failures: list[BaseException] = []
+            try:
+                return await self._answer(request, failures)
+            except Exception as exc:
+                visitor = request.visitor_key
+                if visitor is None or not any(exc is failure for failure in failures):
+                    raise
+                # Provider errors can quote the key back; keep only the failure class.
+                kind = visitor_failure_kind(exc)
+            # Raised outside the handler so the provider's exception is not even chained.
+            raise VisitorModelError(kind, visitor.provider)
 
-    async def _answer(self, request: ChatRequest) -> ChatResponse:
+    async def _answer(self, request: ChatRequest, failures: list[BaseException]) -> ChatResponse:
         start = time.perf_counter()
-        if request.mode != "search" and not self.settings.model_configured:
+        visitor = request.visitor_key if request.mode != "search" else None
+        if request.mode != "search" and visitor is None and not self.settings.model_configured:
             raise ModelNotConfigured(
                 f"尚未配置 {self.settings.api_key_env}；请在本地 .env 中配置并重启，或切换到“本地检索”"
             )
+
+        def chat_model() -> BaseChatModel:
+            if visitor is not None:
+                return build_visitor_model(self.settings, visitor)
+            return build_model(self.settings)
+
+        model_name = self.settings.chat_model
+        if visitor is not None:
+            model_name = visitor.model or visitor_default_model(self.settings, visitor.provider)
         if request.document_ids:
             existing_ids = {doc["id"] for doc in self.store.list_documents(request.document_ids)}
             if existing_ids != set(request.document_ids):
@@ -371,7 +440,7 @@ class ChatEngine:
                     "未调用对话模型；本轮向量检索使用了已配置的 Embedding 服务。"
                 )
         elif request.mode == "rag":
-            model = build_model(self.settings)
+            model = chat_model()
             query = request.message
             if request.history:
                 rewrite_start = time.perf_counter()
@@ -385,12 +454,13 @@ class ChatEngine:
                             *conversation_messages(request),
                         ],
                         usage,
+                        failures,
                     )
                 except IncompleteModelResponse as exc:
                     return ChatResponse(
                         answer=incomplete_answer(exc, evidence),
                         mode=request.mode,
-                        model=self.settings.chat_model,
+                        model=model_name,
                         warnings=evidence.warnings,
                         duration_ms=int((time.perf_counter() - start) * 1000),
                         usage=usage,
@@ -421,12 +491,13 @@ class ChatEngine:
                             ),
                         ],
                         usage,
+                        failures,
                     )
                     answer = text_content(response).strip()
                 except IncompleteModelResponse as exc:
                     answer = incomplete_answer(exc, evidence)
         else:
-            model = build_model(self.settings)
+            model = chat_model()
             agent = create_agent(
                 model=model,
                 tools=make_tools(self.store, self.retriever, self.settings, request, evidence),
@@ -443,7 +514,7 @@ class ChatEngine:
                     {"messages": conversation_messages(request)},
                     config={
                         "recursion_limit": self.settings.max_agent_steps,
-                        "callbacks": [UsageCollector(usage)],
+                        "callbacks": [UsageCollector(usage, failures)],
                     },
                 )
                 new_messages = result["messages"][len(request.history) + 1 :]
@@ -487,7 +558,7 @@ class ChatEngine:
         return ChatResponse(
             answer=answer,
             mode=request.mode,
-            model=None if request.mode == "search" else self.settings.chat_model,
+            model=None if request.mode == "search" else model_name,
             sources=list(evidence.sources.values()),
             steps=evidence.steps,
             warnings=evidence.warnings,

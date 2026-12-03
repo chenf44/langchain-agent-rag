@@ -34,6 +34,7 @@ from openai import (
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.answer_models import VisitorModelError, visitor_key_status
 from app.auth import AuthStore, LoginThrottle, User
 from app.config import Settings
 from app.engine import ChatEngine, ModelNotConfigured, ModelServiceError
@@ -287,6 +288,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             **store.stats(),
             "tools": TOOL_INFO,
             "limits": {"upload_mb": settings.max_upload_mb, "top_k": 8},
+            "visitor_keys": visitor_key_status(settings),
             "notice": (
                 f"{settings.provider_label} 密钥已在服务端配置；尚未验证连接或余额。模型调用会发送问题、对话和选中的资料片段。"
                 if settings.model_configured
@@ -349,6 +351,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/chat", response_model=ChatResponse)
     async def chat(body: ChatRequest, _user: User = Depends(current_user)):
+        if body.visitor_key is not None and not settings.allow_visitor_keys:
+            raise HTTPException(
+                status_code=403,
+                detail="此实例未开启“使用我的 API Key”；请改用服务器模型或本地检索",
+            )
         if body.retrieval not in settings.retrieval_modes:
             raise HTTPException(
                 status_code=400, detail="当前未配置该检索方式，请选择 BM25 或配置 Embedding"
@@ -361,6 +368,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 return await engine.answer(body)
         except ModelNotConfigured as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except VisitorModelError as exc:
+            # Already a fixed message; no chain, so provider text cannot follow it.
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
         except ModelServiceError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         except ValueError as exc:

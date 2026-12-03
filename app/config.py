@@ -81,6 +81,11 @@ class Settings(BaseSettings):
     # Turn on when the site is served over HTTPS so the cookie is never sent in clear text.
     session_cookie_secure: bool = False
 
+    # Let a visitor answer with their own OpenAI or DeepSeek key, sent with each chat
+    # request and never stored. Turn off on an instance whose documents must only ever
+    # reach the provider the operator configured.
+    allow_visitor_keys: bool = True
+
     @field_validator("data_dir", "sample_dir")
     @classmethod
     def resolve_paths(cls, value: Path) -> Path:

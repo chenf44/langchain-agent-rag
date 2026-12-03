@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 TOOL_INFO = [
     {
@@ -32,6 +32,29 @@ class HistoryMessage(BaseModel):
     content: str = Field(min_length=1, max_length=16_000)
 
 
+class VisitorKey(BaseModel):
+    """A visitor's own provider key for one request; never stored, logged or echoed.
+
+    Only the provider name is chosen by the client. Endpoints are server constants and
+    unknown fields are rejected, so there is no way to supply a base URL.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["openai", "deepseek"]
+    api_key: SecretStr
+    model: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_key(cls, value: SecretStr) -> SecretStr:
+        key = value.get_secret_value()
+        # Printable ASCII without spaces: the key becomes an HTTP header value.
+        if not 8 <= len(key) <= 256 or any(not "!" <= character <= "~" for character in key):
+            raise ValueError("API Key 格式不正确")
+        return value
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     mode: Literal["agent", "rag", "search"] = "search"
@@ -40,6 +63,8 @@ class ChatRequest(BaseModel):
     document_ids: list[str] = Field(default_factory=list, max_length=500)
     tools: list[str] = Field(default_factory=lambda: sorted(TOOL_NAMES), max_length=3)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=12)
+    # Optional alternative to the server's model key for rag/agent; ignored by search.
+    visitor_key: VisitorKey | None = None
 
     @field_validator("message")
     @classmethod
