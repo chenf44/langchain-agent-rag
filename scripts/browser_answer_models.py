@@ -458,7 +458,9 @@ def check_switch_off(browser, url):
     page.locator("#mode-rag").click()
     page.locator("#question").fill("RAG 是什么？")
     page.locator("#send-button").click()
-    expect(page.locator("#composer-error")).to_contain_text("DEEPSEEK_API_KEY")
+    # An anonymous visitor is told the effect, not which server variable is missing.
+    expect(page.locator("#composer-error")).to_contain_text("没有配置回答模型")
+    assert "DEEPSEEK_API_KEY" not in page.evaluate("document.documentElement.innerText")
     assert watch.chat_bodies() == []
     page.locator('.nav-item[data-view="settings"]').click()
     expect(page.locator("#settings-visitor-keys")).to_have_text("此实例未开启")

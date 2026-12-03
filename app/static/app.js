@@ -359,7 +359,7 @@
     return '';
   }
   // What answers Agent and RAG questions in this session; null when nothing is selected.
-  // Every status text reads this, so the header, the banner and the settings page agree.
+  // Every status text reads this, so the status row and the settings page agree.
   function sessionAnswerModel() {
     if (state.answerModel === 'visitor' && visitorProviders().length) {
       const provider = visitorProvider();
@@ -372,7 +372,6 @@
         name: ready ? `我的 ${provider.label} API Key · ${model}` : `我的 ${provider.label} API Key · ${pending}`,
         title: ready ? `我的 ${provider.label} API Key · ${model}` : `我的 ${provider.label} API Key ${pending}`,
         detail: ready ? '密钥随每次提问发送 · 未验证连接或额度' : '填写后可用 Agent 与 RAG · 本地检索可用',
-        todo: `已选择「使用我的 API Key」：在「回答模型」中填写你的 ${provider.label} API Key 后，即可使用 Agent 与 RAG；本地检索不需要。`,
         badge: ready ? '我的 API Key · 未验证' : `我的 API Key ${pending}`,
         description: `本次会话的 Agent 与 RAG 使用你自己的 ${provider.label} API Key`,
       };
@@ -388,9 +387,6 @@
         name: ready ? `浏览器模型 · ${label}` : `浏览器模型 · ${pending}`,
         title: ready ? `浏览器模型 · ${label}` : `浏览器模型 · ${pending}`,
         detail: ready ? '在你的浏览器里生成回答 · 仅支持 RAG' : '加载后可用 RAG · 本地检索可用',
-        todo: phase === 'unsupported'
-          ? '已选择「浏览器模型」，但这个浏览器不支持；可在「回答模型」中改用其他选项，或先用本地检索。'
-          : '已选择「浏览器模型」：在「回答模型」中下载并加载模型后，即可使用 RAG；本地检索不需要模型。',
         badge: ready ? '浏览器模型 · 已加载' : `浏览器模型 · ${pending}`,
         description: '本次会话的 RAG 回答由你浏览器里的模型生成',
       };
@@ -406,8 +402,11 @@
     if (state.answerModel === 'server' && state.status?.model_configured) return '';
     if (state.answerModel === 'browser') return browserModelProblem();
     if (state.answerModel === 'visitor') return visitorKeyProblem();
+    // Which variable is missing on the server is the administrator's business.
     const provider = currentChatProvider();
-    return `服务器尚未配置 ${provider.keyEnv}（${provider.label}），此实例也没有开启其他回答模型。`;
+    return isAdmin()
+      ? `服务器尚未配置 ${provider.keyEnv}（${provider.label}），此实例也没有开启其他回答模型。`
+      : '此实例没有配置回答模型，目前只能使用本地检索。';
   }
   function chooseAnswerModel() {
     const options = answerModelOptions().map(option => option.value);
@@ -1034,33 +1033,30 @@
       notice.hidden = false;
       assign('status-notice-text', state.statusError);
       byId('status-notice-action').replaceChildren(document.createTextNode('重新读取'), icon('refresh'));
-    } else if (status && session && session.kind !== 'server') {
-      // The visitor's own key or browser model answers this session: describe that,
-      // not the server's key.
-      assign('model-status-title', session.title);
-      assign('model-status-detail', session.detail);
-      const startup = text(status.startup_notice);
-      notice.hidden = session.ready && !startup;
-      assign('status-notice-text', session.ready ? startup : `${session.todo}${startup}`);
-      byId('status-notice-action').replaceChildren(document.createTextNode('查看设置'), icon('arrow'));
     } else if (status) {
-      assign('model-status-title', status.model_configured ? `${chatProvider.label} · ${text(status.model) || chatProvider.defaultModel} · 已配置` : `${chatProvider.label} 未配置 · 本地检索可用`);
-      assign('model-status-detail', status.model_configured ? '仅确认密钥存在 · 未验证连接或额度' : '本地检索不需要回答模型');
-      notice.hidden = status.model_configured && !text(status.notice);
-      assign('status-notice-text', text(status.notice) || (status.model_configured
-        ? `${chatProvider.label} 密钥已配置，未验证模型连接或额度。`
-        : `尚未配置 ${chatProvider.keyEnv}。可以先使用本地检索。`));
+      // The row says what answers this session. The banner is kept for what needs
+      // attention: a start-up problem, or (for administrators) nothing being able to answer.
+      const serverModel = `${chatProvider.label} ${text(status.model) || chatProvider.defaultModel}`;
+      assign('model-status-title', session?.kind === 'server' ? `服务器模型 · ${serverModel}` : session ? session.title : '没有可用的回答模型');
+      assign('model-status-detail', session?.kind === 'server' ? '已配置 · 未验证连接或额度' : session ? session.detail : '本地检索可用');
+      const unanswered = !session && isAdmin() ? `服务器尚未配置回答模型（${chatProvider.keyEnv}），Agent 与 RAG 暂时不可用。` : '';
+      const message = `${unanswered}${text(status.startup_notice)}`;
+      notice.hidden = !message;
+      assign('status-notice-text', message);
       byId('status-notice-action').replaceChildren(document.createTextNode('查看设置'), icon('arrow'));
     }
     const configured = status?.model_configured;
     // True when something other than the server's own model answers this session.
     const ownModel = !state.statusError && Boolean(session) && session.kind !== 'server';
-    assign('settings-session-model', !status ? '尚未读取' : session ? session.name : '未选择回答模型 · 仅本地检索可用');
-    assign('settings-model-badge', state.statusError ? '读取失败' : ownModel ? session.badge : configured ? '已配置 · 未验证' : status ? '尚未配置' : '状态未知');
+    assign('settings-session-model', !status ? '尚未读取' : session ? session.name : '无 · 仅本地检索可用');
+    assign('settings-server-model', state.statusError ? '本次读取失败，当前状态未知' : !status ? '尚未读取'
+      : configured ? `${chatProvider.label} · ${text(status.model) || chatProvider.defaultModel} · 已配置，未验证连接或额度` : '此实例未配置');
+    assign('settings-model-badge', state.statusError ? '读取失败' : ownModel ? session.badge : session ? '服务器模型 · 未验证' : status ? '尚未配置' : '状态未知');
     assign('settings-provider', status ? `${chatProvider.label}${state.statusError ? ' · 上次读取' : ''}` : '尚未读取');
     assign('settings-model-description', !status ? 'Agent 与 RAG 使用的回答模型'
       : ownModel ? session.description
-        : `Agent 与 RAG 使用服务器配置的 ${chatProvider.label} 模型`);
+        : session ? `本次会话的 Agent 与 RAG 使用服务器配置的 ${chatProvider.label} 模型`
+          : '此实例没有可用的回答模型，Agent 与 RAG 暂时不可用');
     assign('settings-model', text(status?.model, '—'));
     assign('settings-key', state.statusError ? '本次读取失败，当前状态未知' : configured ? `${chatProvider.keyEnv} 已配置 · 密钥仅在服务器` : status ? `尚未配置 ${chatProvider.keyEnv}` : '状态未知');
     assign('settings-visitor-keys', !status ? '尚未读取' : visitorProviders().length
@@ -1070,9 +1066,9 @@
       : `已开启 · ${text(browserModel().label)} · ${state.browser.support?.ok ? '此浏览器支持 WebGPU' : '此浏览器没有可用的 WebGPU'}`);
     assign('model-env-example', status ? modelConfigExample(chatProvider) : '# 尚未读取当前服务商。请刷新配置状态，或查看下方切换说明。');
     assign('model-env-help', status
-      ? `${state.statusError ? '当前读取失败，以下依据上次取得的服务商。' : ''}这是 ${chatProvider.label} 的公开默认配置示例，不是实际密钥或完整配置。实际回答模型以上方状态为准，.env 中可使用你有权访问的模型。${chatProvider.name === 'openai' ? 'Agent 工具由服务器通过 Responses API 调用。' : ''}`
+      ? `${state.statusError ? '当前读取失败，以下依据上次取得的服务商。' : ''}这是 ${chatProvider.label} 的公开默认配置示例，不是实际密钥或完整配置。.env 中可使用你有权访问的模型。${chatProvider.name === 'openai' ? 'Agent 工具由服务器通过 Responses API 调用。' : ''}`
       : '配置示例不包含实际密钥。请勿把密钥粘贴到问题或文档中。');
-    assign('settings-status-notice', state.statusError || text(status?.notice) || '本页只读取服务器配置是否存在，不测试模型连接、不查询余额，也不读取实际密钥。');
+    assign('settings-status-notice', state.statusError || text(status?.notice) || '本页只读取配置是否存在，不测试模型连接、不查询余额，也不读取实际密钥。');
     const provider = text(status?.embedding_provider, 'unknown');
     const serverModel = text(status?.embedding_models?.server?.model);
     assign('settings-embedding', provider === 'none' ? '未配置 · 关键词检索可用' : provider === 'openai' ? `OpenAI 兼容服务${serverModel ? ` · ${serverModel}` : ''} · 已配置` : provider === 'ollama' ? `Ollama${serverModel ? ` · ${serverModel}` : ''} · 已配置` : '尚未读取');

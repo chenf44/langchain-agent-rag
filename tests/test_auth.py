@@ -225,3 +225,22 @@ def test_manage_users_cli(team_settings, monkeypatch, capsys):
     assert "root\t管理员" in capsys.readouterr().out
     assert run(["role", "root", "member"], team_settings) == 1
     assert "至少需要保留" in capsys.readouterr().err
+
+
+def test_server_configuration_details_are_worded_for_administrators_only(settings, client):
+    # Which variable is missing is the administrator's business; a visitor is told the
+    # effect and what they can do instead.
+    question = {"message": "RAG 是什么？", "mode": "rag"}
+    notice = client.get("/api/status").json()["notice"]
+    refused = client.post("/api/chat", json=question)
+    assert "DEEPSEEK_API_KEY" in notice
+    assert refused.status_code == 503 and "DEEPSEEK_API_KEY" in refused.json()["detail"]
+
+    guest_settings = settings.model_copy(update={"open_access_role": "member"})
+    with TestClient(create_app(guest_settings)) as guest:
+        notice = guest.get("/api/status").json()["notice"]
+        refused = guest.post("/api/chat", json=question)
+    assert refused.status_code == 503
+    for text in (notice, refused.json()["detail"]):
+        assert "没有配置服务器模型" in text
+        assert "API_KEY" not in text and ".env" not in text

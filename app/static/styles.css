@@ -1094,3 +1094,11 @@ h5.md-heading { font-size: 1.05em; }
   .starter-grid { grid-template-columns: minmax(0, 1fr); }
   .page-heading { flex-wrap: wrap; }
 }
+
+/* ---------- Settings: what is in use for everyone, server set-up for administrators ---------- */
+.setup-details { margin-top: 18px; padding-top: 6px; border-top: 1px solid #e8eedf; }
+.setup-details > summary { min-height: 40px; color: #445a3c; font-size: 13px; font-weight: 600; }
+.setup-details > summary .icon { transition: transform .18s; }
+.setup-details[open] > summary { margin-bottom: 4px; }
+.setup-details .settings-facts > div:first-child { border-top: 0; }
+.setup-details .field-help { margin-top: 12px; }

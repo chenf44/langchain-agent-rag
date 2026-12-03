@@ -295,7 +295,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"user": user.public(), "auth_required": settings.auth_required}
 
     @app.get("/api/status")
-    def status(_user: User = Depends(current_user)):
+    def status(user: User = Depends(current_user)):
         offered = [
             name
             for name, allowed in (
@@ -306,6 +306,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
         alternatives = (
             f"也可以在工作台的「回答模型」中改用{'或'.join(offered)}。" if offered else ""
+        )
+        # Which variable to set is for administrators; other people only need the effect.
+        unconfigured = (
+            f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索。"
+            if user.is_admin
+            else "此实例没有配置服务器模型；可先使用本地检索。"
         )
         return {
             "name": "知屿",
@@ -327,8 +333,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "notice": (
                 f"服务器已配置 {settings.provider_label} 的 API Key；尚未验证连接或余额。使用服务器模型时，问题、对话和检索到的文档片段会发送给 {settings.provider_label}。"
                 if settings.model_configured
-                else f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索。"
-                + alternatives
+                else unconfigured + alternatives
             )
             + app.state.startup_notice,
             # The same start-up message on its own, for pages that word the rest themselves.
@@ -389,7 +394,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"deleted": True}
 
     @app.post("/api/chat", response_model=ChatResponse)
-    async def chat(body: ChatRequest, _user: User = Depends(current_user)):
+    async def chat(body: ChatRequest, user: User = Depends(current_user)):
         if body.visitor_key is not None and not settings.allow_visitor_keys:
             raise HTTPException(
                 status_code=403,
@@ -413,7 +418,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with app.state.chat_semaphore, asyncio.timeout(settings.request_timeout):
                 return await engine.answer(body)
         except ModelNotConfigured as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            # The missing variable is named for administrators only.
+            detail = (
+                str(exc)
+                if user.is_admin
+                else "此实例没有配置服务器模型；请切换到“本地检索”，或在「回答模型」中改用其他选项"
+            )
+            raise HTTPException(status_code=503, detail=detail) from exc
         except VisitorModelError as exc:
             # Already a fixed message; no chain, so provider text cannot follow it.
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None

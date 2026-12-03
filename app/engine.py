@@ -419,7 +419,7 @@ class ChatEngine:
         visitor = request.visitor_key if generates else None
         if generates and visitor is None and not self.settings.model_configured:
             raise ModelNotConfigured(
-                f"服务器尚未配置回答模型（{self.settings.api_key_env}）；请切换到“本地检索”，或由管理员在服务器配置后重启"
+                f"服务器尚未配置回答模型（{self.settings.api_key_env}）；请切换到“本地检索”，或在服务器配置后重启"
             )
 
         def chat_model() -> BaseChatModel:

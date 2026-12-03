@@ -327,7 +327,8 @@ uv run python -m scripts.evaluate_retrieval
 # 另一个终端先启动服务，再执行浏览器验收；需要本机 Google Chrome。
 # 该脚本不会登录：请对一个 AUTH_REQUIRED=false 的独立测试实例运行。
 uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
-# 自带临时服务、离线运行：Markdown 渲染的结构与安全（回答、来源摘录、文档预览）。
+# 自带临时服务、离线运行：Markdown 渲染的结构与安全（回答、来源摘录、文档预览），
+# 以及服务器配置说明只对管理员显示。
 uv run python -m scripts.browser_presentation
 ```
 
