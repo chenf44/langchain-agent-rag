@@ -47,8 +47,6 @@ from app.tokenize import tokenize
 logger = logging.getLogger("zhiyu")
 T = TypeVar("T")
 
-_WORD_RE = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
-
 
 class RerankError(RuntimeError):
     """Reranking could not complete. Callers fail; they do not fall back to another order."""
