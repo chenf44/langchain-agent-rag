@@ -1,5 +1,6 @@
 """Server-only configuration. Secrets are never serialized for the browser."""
 
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -89,6 +90,16 @@ class Settings(BaseSettings):
     # request and never stored. Turn off on an instance whose documents must only ever
     # reach the provider the operator configured.
     allow_visitor_keys: bool = True
+    # Offer a small open model that runs in the visitor's browser (WebGPU). The server
+    # then only retrieves. While on, the page's Content-Security-Policy additionally
+    # allows WebAssembly compilation and downloads from the hosts below.
+    allow_browser_model: bool = True
+    # Where the browser may fetch the model from: weights and tokenizer (Hugging Face and
+    # the CDN hosts its downloads redirect to) and the compiled model library (GitHub).
+    browser_model_connect_src: str = (
+        "https://huggingface.co https://*.huggingface.co https://*.hf.co "
+        "https://raw.githubusercontent.com"
+    )
 
     @field_validator("data_dir", "sample_dir")
     @classmethod
@@ -108,6 +119,17 @@ class Settings(BaseSettings):
         if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
             raise ValueError("非本地 API 必须使用 HTTPS，以免明文传输密钥和文档")
         return value.rstrip("/")
+
+    @field_validator("browser_model_connect_src")
+    @classmethod
+    def validate_connect_sources(cls, value: str) -> str:
+        # Becomes part of a response header: only plain https host sources, nothing that
+        # could add a directive or a blanket wildcard.
+        sources = value.split()
+        host = r"(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+        if not sources or any(not re.fullmatch(f"https://{host}", item) for item in sources):
+            raise ValueError("BROWSER_MODEL_CONNECT_SRC 只能是以空格分隔的 https://主机 来源")
+        return " ".join(sources)
 
     @field_validator("openai_model", "deepseek_model", "anthropic_model")
     @classmethod

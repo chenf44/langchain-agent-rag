@@ -57,13 +57,14 @@ class VisitorKey(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
-    mode: Literal["agent", "rag", "search"] = "search"
+    # "retrieve" is rag without the generation step: the browser model writes the answer.
+    mode: Literal["agent", "rag", "search", "retrieve"] = "search"
     retrieval: Literal["bm25", "vector", "hybrid"] = "bm25"
     top_k: int = Field(default=4, ge=1, le=8)
     document_ids: list[str] = Field(default_factory=list, max_length=500)
     tools: list[str] = Field(default_factory=lambda: sorted(TOOL_NAMES), max_length=3)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=12)
-    # Optional alternative to the server's model key for rag/agent; ignored by search.
+    # Optional alternative to the server's model key for rag/agent; ignored otherwise.
     visitor_key: VisitorKey | None = None
 
     @field_validator("message")
@@ -121,6 +122,30 @@ class Step(BaseModel):
     count: int = 0
 
 
+class PromptMessage(BaseModel):
+    role: Literal["system", "user"]
+    content: str
+
+
+class BrowserPrompt(BaseModel):
+    """What the in-browser model needs to answer from this turn's evidence.
+
+    Prompt wording and the citation notes are written by the server so they exist in
+    one place; the browser only generates and applies them.
+    """
+
+    messages: list[PromptMessage]
+    max_tokens: int
+    temperature: float
+    context_window: int
+    # Source IDs whose text is in the prompt; any other [Sx] in the answer is invalid.
+    included_sources: list[str]
+    truncated_sources: list[str]
+    unverified_marker: str
+    unknown_citation_warning: str
+    uncited_warning: str
+
+
 class ChatResponse(BaseModel):
     answer: str
     mode: str
@@ -130,3 +155,5 @@ class ChatResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     duration_ms: int = 0
     usage: dict[str, int] = Field(default_factory=dict)
+    # Only for mode "retrieve" with evidence; then `answer` is empty.
+    browser_prompt: BrowserPrompt | None = None

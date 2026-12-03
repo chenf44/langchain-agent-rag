@@ -21,8 +21,10 @@ from langsmith import tracing_context
 from pydantic import Field, SecretStr
 
 from app.answer_models import (
+    BROWSER_HISTORY_WARNING,
     VISITOR_PROVIDERS,
     VisitorModelError,
+    build_browser_prompt,
     visitor_default_model,
     visitor_failure_kind,
 )
@@ -408,8 +410,9 @@ class ChatEngine:
 
     async def _answer(self, request: ChatRequest, failures: list[BaseException]) -> ChatResponse:
         start = time.perf_counter()
-        visitor = request.visitor_key if request.mode != "search" else None
-        if request.mode != "search" and visitor is None and not self.settings.model_configured:
+        generates = request.mode in {"rag", "agent"}  # search and retrieve call no chat model
+        visitor = request.visitor_key if generates else None
+        if generates and visitor is None and not self.settings.model_configured:
             raise ModelNotConfigured(
                 f"尚未配置 {self.settings.api_key_env}；请在本地 .env 中配置并重启，或切换到“本地检索”"
             )
@@ -428,6 +431,7 @@ class ChatEngine:
                 raise ValueError("所选文档已被删除或不存在，请刷新资料库后重试")
         evidence = RunEvidence()
         usage: dict[str, int] = {}
+        browser_prompt = None
         if request.mode == "search":
             search_start = time.perf_counter()
             chunks = await self.retriever.search(
@@ -456,6 +460,28 @@ class ChatEngine:
                 evidence.warnings.append(
                     "未调用对话模型；本轮向量检索使用了已配置的 Embedding 服务。"
                 )
+        elif request.mode == "retrieve":
+            # The rag retrieval step on its own: same scope, numbering and trace. The
+            # visitor's browser generates from the returned prompt.
+            retrieval_start = time.perf_counter()
+            chunks = await self.retriever.search(
+                request.message,
+                mode=request.retrieval,
+                top_k=request.top_k,
+                document_ids=request.document_ids,
+            )
+            sources = evidence.register(chunks)
+            evidence.record(
+                "search_knowledge", "检索知识库", request.message, retrieval_start, len(sources)
+            )
+            if request.history:
+                evidence.warnings.append(BROWSER_HISTORY_WARNING)
+            if not sources:
+                answer = "当前知识库没有足够依据回答这个问题。请导入相关资料，或调整检索关键词。"
+            else:
+                answer = ""
+                browser_prompt, notes = build_browser_prompt(request.message, sources)
+                evidence.warnings.extend(notes)
         elif request.mode == "rag":
             model = chat_model()
             query = request.message
@@ -562,7 +588,11 @@ class ChatEngine:
             except GraphRecursionError:
                 answer = "Agent 已达到执行步数上限，尚未形成可验证的完整回答。请缩小问题范围，或切换普通 RAG。"
                 evidence.warnings.append("执行因步数限制中止；已保留本轮取得的资料片段。")
-        if not answer:
+        if browser_prompt is not None:
+            # No answer exists yet: the browser generates it and applies the citation
+            # checks to its own text, using the notes carried in the prompt.
+            pass
+        elif not answer:
             answer = "模型没有返回可用的回答，请重试。"
             evidence.warnings.append("模型返回了空文本。")
         if request.mode == "search":
@@ -570,15 +600,16 @@ class ChatEngine:
             # original text, not generated citations, so never rewrite or accuse a model.
             for source in evidence.sources.values():
                 source.cited = True
-        else:
+        elif browser_prompt is None:
             answer = finalize_citations(answer, evidence)
         return ChatResponse(
             answer=answer,
             mode=request.mode,
-            model=None if request.mode == "search" else model_name,
+            model=model_name if generates else None,
             sources=list(evidence.sources.values()),
             steps=evidence.steps,
             warnings=evidence.warnings,
             duration_ms=int((time.perf_counter() - start) * 1000),
             usage=usage,
+            browser_prompt=browser_prompt,
         )

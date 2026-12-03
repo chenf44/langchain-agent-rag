@@ -34,7 +34,12 @@ from openai import (
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.answer_models import VisitorModelError, visitor_key_status
+from app.answer_models import (
+    BROWSER_MAX_QUESTION_CHARS,
+    VisitorModelError,
+    browser_model_status,
+    visitor_key_status,
+)
 from app.auth import AuthStore, LoginThrottle, User
 from app.config import Settings
 from app.engine import ChatEngine, ModelNotConfigured, ModelServiceError
@@ -55,6 +60,24 @@ GUEST_USER = User(id=0, username="访客", role="member")
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=256)
+
+
+def content_security_policy(settings: Settings) -> str:
+    """Strict by default; the browser model adds only what its runtime needs.
+
+    The runtime is a same-origin module, so no script origin is added. It compiles
+    WebAssembly ('wasm-unsafe-eval' permits that and nothing else: no eval, no inline
+    script) and downloads the model from the configured hosts. It uses no worker.
+    """
+    script, connect = "'self'", "'self'"
+    if settings.allow_browser_model:
+        script += " 'wasm-unsafe-eval'"
+        connect += f" {settings.browser_model_connect_src}"
+    return (
+        f"default-src 'self'; script-src {script}; style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data:; connect-src {connect}; font-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+    )
 
 
 def seed_samples(store: KnowledgeStore, settings: Settings) -> dict[str, int]:
@@ -130,6 +153,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine = ChatEngine(store, retriever, settings)
     auth = AuthStore(store)
     throttle = LoginThrottle()
+    security_policy = content_security_policy(settings)
 
     def current_user(request: Request) -> User:
         if not settings.auth_required:
@@ -211,11 +235,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
-            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
-        )
+        response.headers["Content-Security-Policy"] = security_policy
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         return response
@@ -274,6 +294,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/status")
     def status(_user: User = Depends(current_user)):
+        offered = [
+            name
+            for name, allowed in (
+                ("在浏览器运行的开源模型", settings.allow_browser_model),
+                ("你自己的 API Key", settings.allow_visitor_keys),
+            )
+            if allowed
+        ]
+        alternatives = f"也可以在工作台的“回答模型”里改用{'或'.join(offered)}。" if offered else ""
         return {
             "name": "知屿",
             "version": "0.3.0",
@@ -289,15 +318,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "tools": TOOL_INFO,
             "limits": {"upload_mb": settings.max_upload_mb, "top_k": 8},
             "visitor_keys": visitor_key_status(settings),
+            "browser_model": browser_model_status(settings),
             "notice": (
                 f"{settings.provider_label} 密钥已在服务端配置；尚未验证连接或余额。模型调用会发送问题、对话和选中的资料片段。"
                 if settings.model_configured
-                else (
-                    f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；"
-                    "可在工作台的「回答模型」中使用自己的 API Key，或先使用本地检索体验。"
-                    if settings.allow_visitor_keys
-                    else f"未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索体验。"
-                )
+                else f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索体验。"
+                + alternatives
             )
             + app.state.startup_notice,
             # The same start-up message on its own, for pages that word the rest themselves.
@@ -364,6 +390,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=403,
                 detail="此实例未开启“使用我的 API Key”；请改用服务器模型或本地检索",
             )
+        if body.mode == "retrieve":
+            if not settings.allow_browser_model:
+                raise HTTPException(
+                    status_code=403,
+                    detail="此实例未开启浏览器模型；请改用其他回答模型或本地检索",
+                )
+            if len(body.message) > BROWSER_MAX_QUESTION_CHARS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"浏览器模型的上下文很小，问题请控制在 {BROWSER_MAX_QUESTION_CHARS} 个字符以内",
+                )
         if body.retrieval not in settings.retrieval_modes:
             raise HTTPException(
                 status_code=400, detail="当前未配置该检索方式，请选择 BM25 或配置 Embedding"
