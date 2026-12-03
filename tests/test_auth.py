@@ -196,6 +196,28 @@ def test_single_user_mode_acts_as_local_admin(client):
     assert login(client, "anyone", "anything").status_code == 400
 
 
+def test_open_instance_can_be_read_only(settings):
+    # A public demo: no sign-in, visitors may search and ask but not manage the library.
+    guest_settings = settings.model_copy(
+        update={"open_access_role": "member", "seed_samples": True}
+    )
+    with TestClient(create_app(guest_settings)) as guest:
+        assert guest.get("/api/auth/me").json() == {
+            "user": {"id": 0, "username": "访客", "role": "member"},
+            "auth_required": False,
+        }
+        assert guest.get("/api/status").status_code == 200
+        seeded = guest.get("/api/documents").json()["documents"]
+        assert len(seeded) == 6  # start-up seeding still works without an admin
+        assert upload(guest).status_code == 403
+        assert guest.post("/api/documents/seed").status_code == 403
+        assert guest.delete("/api/documents/" + seeded[0]["id"]).status_code == 403
+        assert len(guest.get("/api/documents").json()["documents"]) == 6
+        answer = guest.post("/api/chat", json={"message": "RAG 是什么", "mode": "search"})
+        assert answer.status_code == 200
+        assert answer.json()["sources"]
+
+
 def test_manage_users_cli(team_settings, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", io.StringIO("first admin password\n"))
     assert run(["add", "root", "--admin", "--password-stdin"], team_settings) == 0

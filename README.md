@@ -53,7 +53,7 @@ uv run python -m scripts.manage_users passwd 张三            # 重置密码，
 uv run python -m scripts.manage_users disable 张三           # 停用，并让其立即退出
 ```
 
-密码用 scrypt 加盐哈希保存；会话放在 HttpOnly Cookie 里，数据库只存令牌摘要，默认 7 天有效（`SESSION_DAYS`）。同一账号在同一来源连续输错 5 次密码会被锁定 10 分钟。系统会阻止停用或降级最后一个可用的管理员。通过 HTTPS 提供服务时，请设置 `SESSION_COOKIE_SECURE=true`。只给自己在本机用时，可以设 `AUTH_REQUIRED=false` 回到单用户模式。
+密码用 scrypt 加盐哈希保存；会话放在 HttpOnly Cookie 里，数据库只存令牌摘要，默认 7 天有效（`SESSION_DAYS`）。同一账号在同一来源连续输错 5 次密码会被锁定 10 分钟。系统会阻止停用或降级最后一个可用的管理员。通过 HTTPS 提供服务时，请设置 `SESSION_COOKIE_SECURE=true`。只给自己在本机用时，可以设 `AUTH_REQUIRED=false` 回到单用户模式。如果要把一个免登录的实例公开给访客，请同时设 `OPEN_ACCESS_ROLE=member`：访客可以检索和提问，但不能导入、载入示例或删除资料（见下文“部署到 Vercel”）。
 
 ## 2. 接入 OpenAI 官方 API
 

@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # Team edition: every API call except sign-in needs an account session.
     # Set AUTH_REQUIRED=false only for a single-user instance bound to localhost.
     auth_required: bool = True
+    # What the anonymous visitor may do when AUTH_REQUIRED=false. "admin" is the
+    # single-user default; "member" makes an open instance read-only (search and
+    # ask, no import, seed or delete), which is what a public demo needs.
+    open_access_role: Literal["admin", "member"] = "admin"
     session_days: int = Field(default=7, ge=1, le=90)
     # Turn on when the site is served over HTTPS so the cookie is never sent in clear text.
     session_cookie_secure: bool = False

@@ -47,6 +47,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_COOKIE = "zhiyu_session"
 # Stands in for the signed-in user when AUTH_REQUIRED=false (single-user localhost mode).
 LOCAL_USER = User(id=0, username="本机用户", role="admin")
+# Anonymous visitor of an open instance that is not allowed to manage the library.
+GUEST_USER = User(id=0, username="访客", role="member")
 
 
 class LoginRequest(BaseModel):
@@ -130,7 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def current_user(request: Request) -> User:
         if not settings.auth_required:
-            return LOCAL_USER
+            return LOCAL_USER if settings.open_access_role == "admin" else GUEST_USER
         user = auth.user_for_token(request.cookies.get(SESSION_COOKIE, ""))
         if user is None:
             raise HTTPException(status_code=401, detail="请先登录")
