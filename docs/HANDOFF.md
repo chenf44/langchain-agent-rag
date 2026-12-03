@@ -155,7 +155,7 @@ uv run --extra rerank uvicorn app.main:app --host 127.0.0.1 --port 8000
 工作台新增“回答模型”选择，细节见 [README](<../README.md>) 第 3 节和 [契约](<api-contract.md>)，代码在 [回答模型](<../app/answer_models.py>)：
 
 - **使用我的 API Key**（`ALLOW_VISITOR_KEYS`，默认开）：访客的 OpenAI / DeepSeek / Claude 密钥随每次 `/api/chat` 请求发送，服务器只在该请求内使用，只发往官方地址，不保存、不记录；服务商报错只返回按类别固定的文案。登录、并发、超时和 Agent 预算不变。
-- **开源模型 · 在浏览器运行**（`ALLOW_BROWSER_MODEL`，默认开）：服务器只检索（`retrieve` 模式），Qwen2.5 1.5B Instruct 经自带的 WebLLM 0.2.89 运行时在访客浏览器里生成，仅 RAG。开启时 CSP 多出 `'wasm-unsafe-eval'` 和模型下载来源。
+- **浏览器模型**（`ALLOW_BROWSER_MODEL`，默认开）：服务器只检索（`retrieve` 模式），Qwen2.5 1.5B Instruct 经自带的 WebLLM 0.2.89 运行时在访客浏览器里生成，仅 RAG。开启时 CSP 多出 `'wasm-unsafe-eval'` 和模型下载来源。
 
 **未验证，接手后请先实测：**
 
@@ -170,7 +170,7 @@ uv run --extra rerank uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 工作台新增“向量模型”选择，细节见 [README](<../README.md>) 第 4 节 C 和 [契约](<api-contract.md>)，代码在 [向量模型](<../app/embedding_models.py>) 与 [检索](<../app/retrieval.py>)：
 
-- 选项为“不使用向量”、服务器向量模型（服务器配置了 Embedding 时）、以及用访客自己的 OpenAI Key 调用 text-embedding-3-small / text-embedding-3-large。请求体里是 `visitor_embedding {provider, model, api_key}`；服务商、官方地址和模型来自服务器上的固定表，Key 的处理与访客回答 Key 相同。
+- 选项为“不使用”、服务器向量模型（服务器配置了 Embedding 时）、以及用访客自己的 OpenAI Key 调用 text-embedding-3-small / text-embedding-3-large。请求体里是 `visitor_embedding {provider, model, api_key}`；服务商、官方地址和模型来自服务器上的固定表，Key 的处理与访客回答 Key 相同。
 - 每个请求的向量选择只解析一次：`resolve_embedding(settings, request.visitor_embedding, request.retrieval)` 得到一个 `EmbeddingChoice`（或 `None`，表示服务器自己的 Embedding），再作为 `embedding=` 传给 `Retriever.search`。本地检索、RAG、Agent 工具和 `retrieve` 模式都走这一个入口。
 - 检索器的内存向量索引从“一个”改为“每个缓存键一个”。SQLite 的 `embeddings` 表本来就以 `(chunk_id, fingerprint)` 为主键，表结构没有改动。
 - 开关 `ALLOW_VISITOR_EMBEDDINGS`：不设置时跟随 `ALLOW_VISITOR_KEYS`，可单独开关。

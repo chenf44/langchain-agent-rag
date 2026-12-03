@@ -28,7 +28,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 运行时数据存于项目的本地 SQLite 数据库，不保存上传文件的原始路径，也不执行文档中的代码。停止服务使用 `Ctrl+C`。8000 已占用时，指定其他端口并打开对应地址。不要用 `--host 0.0.0.0` 直接向公网暴露。
 
-![知屿本地知识工作台](<docs/images/workspace-desktop.png>)
+![知屿问答工作台](<docs/images/workspace-desktop.png>)
 
 ### 团队版：账号与权限（`team` 分支）
 
@@ -126,7 +126,7 @@ Agent 的工具允许列表：
 | 选项 | 回答在哪里生成 | 模式 | 需要什么 |
 |---|---|---|---|
 | 服务器模型 | 服务器 `.env` 里配置的 OpenAI / DeepSeek | Agent、RAG | 服务器已配置 Key 时才出现 |
-| 开源模型 · 在浏览器运行 | 访客自己的浏览器（WebLLM + WebGPU），Qwen2.5 1.5B Instruct | 仅 RAG | 较新的桌面版 Chrome / Edge 和可用的 WebGPU；首次下载约 1 GB |
+| 浏览器模型 | 访客自己的浏览器（WebLLM + WebGPU），Qwen2.5 1.5B Instruct | 仅 RAG | 较新的桌面版 Chrome / Edge 和可用的 WebGPU；首次下载约 1 GB |
 | 使用我的 API Key | OpenAI / DeepSeek / Claude 的官方接口，经本服务器转发 | Agent、RAG | 访客自己的 Key |
 
 默认选中：服务器配置了模型时用服务器模型；否则浏览器支持 WebGPU 就选浏览器模型，再否则选“使用我的 API Key”。你选过之后页面不会替你换回去；只有服务器不再提供该选项时才会改选，并弹出提示。浏览器模型不会自动下载，必须点“下载并加载模型”。
@@ -140,7 +140,7 @@ Agent 的工具允许列表：
 - 勾选“在这个浏览器记住密钥”才会写入 `localStorage` 的 `zhiyu.visitor-api-key` 一项；取消勾选、切换服务商、退出登录或服务器关闭此功能时立即删除。不勾选时密钥只在当前页面内存里，刷新即清除。
 - 费用由密钥所属账户承担；问题、必要的历史和检索片段会发给所选服务商。
 
-**开源模型 · 在浏览器运行**
+**浏览器模型**
 
 - 服务器只做检索（`/api/chat` 的 `retrieve` 模式，与普通 RAG 的检索步骤、资料范围和 `[S1]` 编号完全相同），并把提示词一起返回；回答由浏览器里的模型生成，再按与服务器回答相同的方式以纯文本显示、核对引用编号。
 - 模型是 `Qwen2.5-1.5B-Instruct-q4f16_1-MLC`；显卡不支持 `shader-f16` 时改用 `Qwen2.5-1.5B-Instruct-q4f32_1-MLC`。两个 ID 和 4096 token 的上下文窗口都取自所带运行时的模型清单（清单标注的显存需求约 1.6 GB / 1.9 GB）。
@@ -237,11 +237,11 @@ DEFAULT_RETRIEVAL=hybrid
 
 | 选项 | 向量由谁生成 | 何时出现 |
 |---|---|---|
-| 不使用向量 · 仅 BM25 关键词检索 | 不生成 | 始终；服务器没有配置 Embedding 时的默认项 |
-| 服务器向量模型 · 模型名 | 服务器按上面 A / B 配置的服务 | 服务器配置了 `EMBEDDING_PROVIDER` 时，且为默认项 |
-| text-embedding-3-small / text-embedding-3-large · OpenAI · 用我的 Key | OpenAI 官方接口，用访客自己的 Key | `ALLOW_VISITOR_EMBEDDINGS` 开启时 |
+| 不使用 | 不生成（只有关键词检索） | 始终；服务器没有配置向量模型时的默认项 |
+| 服务器向量模型 | 服务器按上面 A / B 配置的服务 | 服务器配置了 `EMBEDDING_PROVIDER` 时，且为默认项 |
+| text-embedding-3-small / text-embedding-3-large（列在“用我的 OpenAI API Key”分组下） | OpenAI 官方接口，用访客自己的 Key | `ALLOW_VISITOR_EMBEDDINGS` 开启时 |
 
-选了向量模型，“检索方式”里才有 Vector 和 Hybrid；选“不使用向量”就只剩 BM25。页面不会替访客改选：选向量模型不会自动把检索方式换成 Vector，改回“不使用向量”时若检索方式被迫回到 BM25 会弹出提示。本地检索、RAG、Agent（`search_knowledge` 工具）和浏览器模型的检索都使用同一个选择。
+选了向量模型，“检索方式”里才有向量检索（Vector）和混合检索（Hybrid）；选“不使用”就只剩关键词检索（BM25）。页面不会替访客改选：选向量模型不会自动把检索方式换成向量检索，改回“不使用”时若检索方式被迫回到关键词检索会弹出提示。本地检索、RAG、Agent（`search_knowledge` 工具）和浏览器模型的检索都使用同一个选择。
 
 - **密钥**：与“使用我的 API Key”同一套规则。Key 只在 Vector / Hybrid 的提问里随 `/api/chat` 请求体发送，服务器只在该请求内使用，只发往 `https://api.openai.com/v1`（不受 `EMBEDDING_BASE_URL`、`OPENAI_BASE_URL` 影响），不写数据库、日志、响应或报错。如果“回答模型”已经选了 OpenAI 并填了 Key，页面直接沿用，不用再填；否则向量模型旁会出现单独的 OpenAI Key 输入框（勾选“记住”时存为浏览器里的另一个条目 `zhiyu.visitor-embedding-key`，取消勾选或退出登录即删除）。DeepSeek 和 Claude 没有 Embedding 接口，它们的 Key 不能用于向量模型。
 - **只能选表里的模型**：服务商和模型来自 [app/embedding_models.py](<app/embedding_models.py>) 里的固定表，客户端只提交 `{provider, model, api_key}`，不能指定地址、维度或其他参数。以后要加一个 OpenAI 兼容的 Embedding 服务商，在表里加一行即可。
@@ -369,7 +369,7 @@ uv run python -m scripts.browser_presentation
 
 - **数据不持久**：每个函数实例启动时把 `sample_docs/` 重新载入到自己的 `/tmp`，实例回收后即消失。这种部署只适合展示示例资料，不能当作团队知识库使用。
 - **不要放私有资料**：免登录的实例上，任何能打开网址的人都能读到库里的全部内容。
-- **回答模型**：不配置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY` 时，访客仍可用“开源模型 · 在浏览器运行”或“使用我的 API Key”（两个开关默认开启，无需额外环境变量；只读访客也能用），见第 3 节“回答模型”。要关闭，设 `ALLOW_BROWSER_MODEL=false` / `ALLOW_VISITOR_KEYS=false`。配置服务器 Key 后模型费用由服务器承担，公开站点请谨慎。
+- **回答模型**：不配置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY` 时，访客仍可用“浏览器模型”或“使用我的 API Key”（两个开关默认开启，无需额外环境变量；只读访客也能用），见第 3 节“回答模型”。要关闭，设 `ALLOW_BROWSER_MODEL=false` / `ALLOW_VISITOR_KEYS=false`。配置服务器 Key 后模型费用由服务器承担，公开站点请谨慎。
 - **向量模型**：访客可以在“向量模型”里用自己的 OpenAI Key 选择 text-embedding-3-small / large（`ALLOW_VISITOR_EMBEDDINGS` 不设置时跟随 `ALLOW_VISITOR_KEYS`，所以无需新增环境变量；只读访客也能用），见第 4 节 C。向量缓存在实例自己的 `/tmp` 里，实例回收后由下一位使用该模型的访客重新生成（六篇示例资料共 36 个片段）。函数的最长执行时间如果短于 `REQUEST_TIMEOUT`，首次生成可能被平台提前中断；已完成的批次仍在缓存里，重试会继续。这一点没有在 Vercel 上实测。
 - **公开站点上的访客 Key**：任何人都能借这个站点用任意 Key 调用三家服务商的官方接口（受并发上限和超时约束），也就能借它试探某个 Key 是否有效。不能接受时请关闭 `ALLOW_VISITOR_KEYS`。
 - **静态文件不经过应用**：Vercel 在构建时把 `app/static/` 下的文件放到 CDN，这些响应不经过 FastAPI 中间件，也就不带应用设置的安全响应头。真正生效的 CSP 是 `/` 返回的 HTML 文档上的那一份（它由函数返回，带完整响应头）。浏览器模型的运行时因此设计成由页面 `import()` 的同源模块、在主线程运行：模块的编译和联网都受页面这份 CSP 约束，与它自己的响应头无关。如果改用 Worker，Worker 会按自己脚本响应的头取策略，在 Vercel 上等于没有策略，所以没有这样做。同理，不要让用户直接打开 `/static/index.html`。
