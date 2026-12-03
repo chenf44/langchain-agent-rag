@@ -147,6 +147,25 @@
     if (state.visitor.model && !visitorModelPattern.test(state.visitor.model)) return '模型名称只能包含字母、数字和 . _ : -，最长 64 个字符；留空则使用默认模型。';
     return '';
   }
+  // What answers Agent and RAG questions in this session; null when nothing is selected.
+  // Every status text reads this, so the header, the banner and the settings page agree.
+  function sessionAnswerModel() {
+    if (state.answerModel === 'visitor' && visitorProviders().length) {
+      const provider = visitorProvider();
+      return {
+        kind: 'visitor',
+        ready: !visitorKeyProblem(),
+        started: Boolean(state.visitor.apiKey),
+        label: provider.label,
+        model: state.visitor.model || text(provider.default_model) || '默认模型',
+      };
+    }
+    if (state.answerModel === 'server' && state.status?.model_configured) {
+      const provider = currentChatProvider();
+      return { kind: 'server', ready: true, label: provider.label, model: text(state.status.model) || provider.defaultModel };
+    }
+    return null;
+  }
   // Why the selected answer model cannot be used right now; '' when it is ready.
   function answerModelProblem() {
     if (state.answerModel === 'server' && state.status?.model_configured) return '';
@@ -172,6 +191,7 @@
     state.answerModelTouched = true;
     hideComposerError();
     renderAnswerModel();
+    renderStatus();
     renderMode();
     updateComposer();
   }
@@ -239,6 +259,7 @@
     byId('visitor-remember').checked = state.visitor.remember;
     hideComposerError();
     renderVisitorKeyError();
+    renderStatus();
     renderMode();
   }
   function visitorProviderChanged() {
@@ -247,6 +268,7 @@
     persistVisitorKey();
     hideComposerError();
     renderAnswerModel();
+    renderStatus();
     renderMode();
     byId('visitor-api-key').focus();
   }
@@ -532,6 +554,7 @@
     const chatProvider = currentChatProvider();
     const modelStatus = byId('model-status');
     const notice = byId('status-notice');
+    const session = sessionAnswerModel();
     modelStatus.classList.toggle('is-error', Boolean(state.statusError));
     notice.classList.toggle('is-error', Boolean(state.statusError));
     if (state.statusError) {
@@ -540,6 +563,16 @@
       notice.hidden = false;
       assign('status-notice-text', state.statusError);
       byId('status-notice-action').replaceChildren(document.createTextNode('重新读取'), icon('refresh'));
+    } else if (status && session?.kind === 'visitor') {
+      // The visitor's own key answers this session, so describe that, not the server's key.
+      const pending = session.started ? '密钥或模型名格式不正确' : '密钥待填写';
+      assign('model-status-title', session.ready ? `我的 ${session.label} Key · ${session.model}` : `我的 ${session.label} Key ${pending} · 本地检索可用`);
+      assign('model-status-detail', session.ready ? '密钥随每次提问发送 · 未验证连接或额度' : '填写后可用 Agent 与 RAG · 本地检索不需要密钥');
+      const startup = text(status.startup_notice);
+      notice.hidden = session.ready && !startup;
+      assign('status-notice-text', session.ready ? startup
+        : `已选择「使用我的 API Key」：在右侧「回答模型」填写你的 ${session.label} 密钥后，即可使用 Agent 与 RAG；本地检索不需要密钥。${startup}`);
+      byId('status-notice-action').replaceChildren(document.createTextNode('查看设置'), icon('arrow'));
     } else if (status) {
       assign('model-status-title', status.model_configured ? `${chatProvider.label} · ${text(status.model) || chatProvider.defaultModel} · 已配置` : `${chatProvider.label} 未配置 · 本地检索可用`);
       assign('model-status-detail', status.model_configured ? '仅确认密钥存在 · 未验证连接或额度' : 'BM25 无需 API Key · 不调用语言模型');
@@ -550,9 +583,16 @@
       byId('status-notice-action').replaceChildren(document.createTextNode('查看设置'), icon('arrow'));
     }
     const configured = status?.model_configured;
-    assign('settings-model-badge', state.statusError ? '读取失败' : configured ? '已配置 · 未验证' : status ? '尚未配置' : '状态未知');
+    const ownKey = !state.statusError && session?.kind === 'visitor';
+    assign('settings-session-model', !status ? '尚未读取'
+      : session?.kind === 'visitor' ? (session.ready ? `我的 ${session.label} Key · ${session.model}` : `我的 ${session.label} Key · 尚未填写完整`)
+        : session ? `服务器模型 · ${session.label} ${session.model}`
+          : '未选择回答模型 · 仅本地检索可用');
+    assign('settings-model-badge', state.statusError ? '读取失败' : ownKey ? (session.ready ? '使用我的 Key · 未验证' : '我的 Key 待填写') : configured ? '已配置 · 未验证' : status ? '尚未配置' : '状态未知');
     assign('settings-provider', status ? `${chatProvider.label}${state.statusError ? ' · 上次读取' : ''}` : '尚未读取');
-    assign('settings-model-description', status ? `Agent 与 RAG 使用服务器选择的 ${chatProvider.label} 模型` : 'Agent 与 RAG 使用服务器选择的模型提供方');
+    assign('settings-model-description', !status ? 'Agent 与 RAG 使用服务器选择的模型提供方'
+      : ownKey ? `本次会话的 Agent 与 RAG 使用你自己的 ${session.label} Key；其余各行是服务器自身的配置`
+        : `Agent 与 RAG 使用服务器选择的 ${chatProvider.label} 模型`);
     assign('settings-model', text(status?.model, '—'));
     assign('settings-key', state.statusError ? '本次读取失败，当前状态未知' : configured ? `${chatProvider.keyEnv} 已配置 · 密钥仅在服务器` : status ? `尚未配置 ${chatProvider.keyEnv}` : '状态未知');
     assign('settings-visitor-keys', !status ? '尚未读取' : visitorProviders().length

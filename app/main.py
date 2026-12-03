@@ -292,9 +292,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "notice": (
                 f"{settings.provider_label} 密钥已在服务端配置；尚未验证连接或余额。模型调用会发送问题、对话和选中的资料片段。"
                 if settings.model_configured
-                else f"未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索体验。"
+                else (
+                    f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；"
+                    "可在工作台的「回答模型」中使用自己的 API Key，或先使用本地检索体验。"
+                    if settings.allow_visitor_keys
+                    else f"未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索体验。"
+                )
             )
             + app.state.startup_notice,
+            # The same start-up message on its own, for pages that word the rest themselves.
+            "startup_notice": app.state.startup_notice,
         }
 
     @app.get("/api/documents")
