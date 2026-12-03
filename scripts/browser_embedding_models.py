@@ -127,22 +127,24 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     # Before choosing: whose key, what it is used for, and roughly how much text.
     note = page.locator("#embedding-cost-note")
     expect(note).to_be_visible()
-    expect(note).to_contain_text("你的 Key 会被用来为资料库文本生成向量")
+    expect(note).to_contain_text("你的 API Key 会被用来为知识库文本生成向量")
     expect(note).to_contain_text(f"{status['documents']} 篇文档、{status['chunks']} 个片段")
     expect(note).to_contain_text("OpenAI")
     assert offered["library_chars"] > 0
     watch.assert_clean()
     shot(page, output, "embedding-none-1280.png")
 
-    # Choosing a model enables Vector and Hybrid; the retrieval mode itself is not touched.
+    # Choosing a model enables vector and hybrid retrieval; the mode itself is not touched.
     page.locator("#embedding-model").select_option(SMALL)
     assert option_values(page, "#retrieval") == ALL_MODES
     expect(page.locator("#retrieval")).to_have_value("bm25")
-    expect(page.locator("#embedding-model option:checked")).to_have_text(
-        "text-embedding-3-small · OpenAI · 用我的 Key"
+    # The option is the bare model name; its group says whose key pays for it.
+    expect(page.locator("#embedding-model option:checked")).to_have_text("text-embedding-3-small")
+    expect(page.locator("#embedding-model optgroup")).to_have_attribute(
+        "label", "用我的 OpenAI API Key"
     )
     expect(page.locator("#embedding-model-help")).to_contain_text("OpenAI text-embedding-3-small")
-    expect(page.locator("#embedding-mode-hint")).to_contain_text("仍是 BM25")
+    expect(page.locator("#embedding-mode-hint")).to_contain_text("仍是关键词检索")
     expect(page.locator("#embedding-key-form")).to_be_visible()
     key_input = page.locator("#embedding-api-key")
     expect(key_input).to_be_visible()
@@ -150,7 +152,7 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     expect(key_input).to_have_attribute("type", "password")
     expect(key_input).to_have_attribute("autocomplete", "off")
     expect(page.locator("#embedding-key-reuse")).to_be_hidden()
-    expect(page.locator("#embedding-key-help")).to_contain_text("没有 Embedding 接口")
+    expect(page.locator("#embedding-key-help")).to_contain_text("不提供向量模型")
     expect(page.locator("#embedding-key-help")).to_contain_text("DeepSeek")
     expect(page.locator("#embedding-key-help")).to_contain_text("Claude")
 
@@ -194,8 +196,10 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     counts = [count for *_, count in embeddings.calls]
     assert counts[0] == 1 and sum(counts[1:]) == status["chunks"] and max(counts) <= 32
     first_use = len(counts)
-    expect(turn.locator(".turn-meta")).to_contain_text("HYBRID")
-    expect(turn.locator(".turn-meta")).to_contain_text("OpenAI text-embedding-3-small · 我的 Key")
+    expect(turn.locator(".turn-meta")).to_contain_text("混合检索")
+    expect(turn.locator(".turn-meta")).to_contain_text(
+        "OpenAI text-embedding-3-small · 我的 API Key"
+    )
     expect(turn.locator(".answer-disclaimer")).to_contain_text("OpenAI text-embedding-3-small")
     assert EMBEDDING_KEY not in page_text(page)
     assert EMBEDDING_KEY not in page.evaluate("document.documentElement.outerHTML")
@@ -256,10 +260,10 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     expect(page.locator("#embedding-key-reuse")).to_contain_text("不需要再输入")
     expect(page.locator("#embedding-api-key")).to_be_hidden()
     expect(page.locator("#embedding-remember")).to_be_hidden()
-    expect(page.locator("#retrieval-description")).to_contain_text("沿用回答模型的 Key")
+    expect(page.locator("#retrieval-description")).to_contain_text("沿用回答模型的 API Key")
     calls = len(embeddings.calls)
     ask(page, "RAG 是什么？")
-    expect(page.locator(".turn-meta").last).to_contain_text("沿用回答模型的 Key")
+    expect(page.locator(".turn-meta").last).to_contain_text("沿用回答模型的 API Key")
     body = watch.chat_bodies()[-1]
     assert body["visitor_key"] == {"provider": "openai", "api_key": ANSWER_KEY}
     assert body["visitor_embedding"] == {
@@ -277,11 +281,11 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     # The settings page describes this session, not only the server's configuration.
     page.locator('.nav-item[data-view="settings"]').click()
     expect(page.locator("#settings-session-embedding")).to_contain_text(
-        "OpenAI text-embedding-3-small · 沿用回答模型的 Key"
+        "OpenAI text-embedding-3-small · 沿用回答模型的 API Key"
     )
     expect(page.locator("#settings-embedding")).to_contain_text("未配置")
     expect(page.locator("#settings-visitor-embeddings")).to_contain_text("已开启")
-    expect(page.locator("#settings-retrieval")).to_have_text("BM25 / Vector / Hybrid")
+    expect(page.locator("#settings-retrieval")).to_have_text("关键词检索 / 向量检索 / 混合检索")
     assert page.locator('#view-settings input[type="password"]').count() == 0
     shot(page, output, "embedding-settings-1280.png")
     page.locator('.nav-item[data-view="workspace"]').click()
@@ -317,7 +321,7 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     page.locator("#embedding-model").select_option("none")
     assert option_values(page, "#retrieval") == ["bm25"]
     expect(page.locator("#retrieval")).to_have_value("bm25")
-    expect(page.locator(".toast").last).to_contain_text("检索方式已改回 BM25")
+    expect(page.locator(".toast").last).to_contain_text("检索方式已改回关键词检索")
     expect(page.locator("#embedding-key-form")).to_be_hidden()
     calls = len(embeddings.calls)
     ask(page, "BM25 是什么？")
@@ -390,9 +394,7 @@ def check_server_embedder(browser, url, embeddings, output):
     page.goto(url, wait_until="networkidle")
     assert option_values(page, "#embedding-model") == ["none", "server", SMALL, LARGE]
     expect(page.locator("#embedding-model")).to_have_value("server")
-    expect(page.locator("#embedding-model option:checked")).to_have_text(
-        "服务器向量模型 · internal-embedding"
-    )
+    expect(page.locator("#embedding-model option:checked")).to_have_text("服务器向量模型")
     expect(page.locator("#embedding-model-help")).to_contain_text("internal-embedding")
     assert option_values(page, "#retrieval") == ALL_MODES
     expect(page.locator("#retrieval")).to_have_value("hybrid")
@@ -415,7 +417,7 @@ def check_server_embedder(browser, url, embeddings, output):
     page.locator("#refresh-status").click()
     expect(page.locator(".toast").last).to_contain_text("配置状态已刷新")
     expect(page.locator("#settings-session-embedding")).to_contain_text(
-        "OpenAI text-embedding-3-small · 我的 Key"
+        "OpenAI text-embedding-3-small · 我的 API Key"
     )
     expect(page.locator("#settings-embedding")).to_contain_text("internal-embedding")
     page.locator('.nav-item[data-view="workspace"]').click()
@@ -447,7 +449,7 @@ def check_switch_off(browser, url):
     assert option_values(page, "#retrieval") == ["bm25"]
     expect(page.locator("#embedding-cost-note")).to_be_hidden()
     expect(page.locator("#embedding-key-form")).to_be_hidden()
-    expect(page.locator("#embedding-model-help")).to_contain_text("只提供 BM25")
+    expect(page.locator("#embedding-model-help")).to_contain_text("只提供关键词检索")
     assert stored(page) is None
     # Visitor answer keys are a separate switch and stay available.
     assert "visitor" in option_values(page)

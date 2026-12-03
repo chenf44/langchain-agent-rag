@@ -335,7 +335,7 @@ def check_guest_instance(browser, url, providers, output):
     assert not page.evaluate("Boolean(window.__injected)")
     assert page.locator(".answer-text img, .answer-text script").count() == 0
     expect(page.locator(".chat-turn .citation-link").first).to_have_text("S1")
-    expect(page.locator(".turn-meta").last).to_contain_text("我的 OpenAI Key")
+    expect(page.locator(".turn-meta").last).to_contain_text("我的 OpenAI API Key")
     assert VISITOR_KEY not in page.evaluate("document.documentElement.innerText")
     assert VISITOR_KEY not in page.evaluate("document.documentElement.outerHTML")
     assert VISITOR_KEY not in page.url
@@ -375,7 +375,7 @@ def check_guest_instance(browser, url, providers, output):
     page.locator("#mode-search").click()
     page.locator("#question").fill("BM25")
     page.locator("#send-button").click()
-    expect(page.locator(".chat-turn").last.locator(".answer-text")).to_contain_text(
+    expect(page.locator(".chat-turn").last.locator(".answer-disclaimer")).to_contain_text(
         "未调用语言模型"
     )
     assert "visitor_key" not in watch.chat_bodies()[-1]
@@ -405,7 +405,7 @@ def check_guest_instance(browser, url, providers, output):
     page.locator("#visitor-api-key").fill(VISITOR_KEY)
     page.locator("#question").fill("RAG 是什么？")
     page.locator("#send-button").click()
-    expect(page.locator(".turn-meta").last).to_contain_text("我的 DeepSeek Key")
+    expect(page.locator(".turn-meta").last).to_contain_text("我的 DeepSeek API Key")
     assert watch.chat_bodies()[-1]["visitor_key"]["provider"] == "deepseek"
     assert providers.hosts[-1] == "api.deepseek.com"
     page.locator("#visitor-remember").uncheck()
@@ -503,7 +503,7 @@ def check_team_instance(browser, url, providers):
     expect(page.locator("#answer-model")).to_have_value("visitor")
     page.locator("#question").fill("RAG 如何检索？")
     page.locator("#send-button").click()
-    expect(page.locator(".turn-meta").last).to_contain_text("我的 OpenAI Key")
+    expect(page.locator(".turn-meta").last).to_contain_text("我的 OpenAI API Key")
     assert providers.keys[-1] == VISITOR_KEY
     assert stored(page) is not None
 
@@ -641,7 +641,7 @@ def check_browser_model(browser, url, output):
     assert not page.evaluate("Boolean(window.__injected)")
     assert page.locator(".answer-text img, .answer-text script").count() == 0
     expect(turn.locator(".citation-link")).to_have_text("S1")
-    expect(turn.locator(".answer-disclaimer")).to_contain_text("浏览器里的开源小模型")
+    expect(turn.locator(".answer-disclaimer")).to_contain_text("由浏览器模型在你的设备上生成")
     expect(warning(turn, "不存在的引用编号")).to_have_count(1)
     expect(turn.locator(".source-card").first.locator(".source-cited")).to_have_text("已引用")
     assert turn.locator(".source-card").count() == len(response["sources"]) > 1

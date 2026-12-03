@@ -190,7 +190,7 @@ def test_cross_site_login_is_refused(team):
 def test_single_user_mode_acts_as_local_admin(client):
     me = client.get("/api/auth/me").json()
     assert me == {
-        "user": {"id": 0, "username": "本机用户", "role": "admin"},
+        "user": {"id": 0, "username": "管理员", "role": "admin"},
         "auth_required": False,
     }
     assert login(client, "anyone", "anything").status_code == 400

@@ -495,7 +495,7 @@ def test_embedding_failure_is_not_blamed_on_the_visitor_key(settings, upstream):
         response = ask(client, "openai", retrieval="vector")
     assert response.status_code == 502
     assert "你填写的" not in response.json()["detail"]
-    assert "Embedding" in response.json()["detail"]
+    assert "向量模型" in response.json()["detail"]
     assert upstream.requests == []
 
 

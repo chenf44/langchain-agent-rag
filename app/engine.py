@@ -419,7 +419,7 @@ class ChatEngine:
         visitor = request.visitor_key if generates else None
         if generates and visitor is None and not self.settings.model_configured:
             raise ModelNotConfigured(
-                f"尚未配置 {self.settings.api_key_env}；请在本地 .env 中配置并重启，或切换到“本地检索”"
+                f"服务器尚未配置回答模型（{self.settings.api_key_env}）；请切换到“本地检索”，或由管理员在服务器配置后重启"
             )
 
         def chat_model() -> BaseChatModel:
@@ -459,14 +459,14 @@ class ChatEngine:
                     )
                 )
             else:
-                answer = "当前知识库没有找到匹配片段。可以换用资料中的具体术语，或先导入相关文档。\n\n本轮未调用语言模型。"
+                answer = "当前知识库没有找到匹配片段。可以换用文档中的具体术语，或扩大检索范围。\n\n本轮未调用语言模型。"
             if request.history:
                 evidence.warnings.append("本地检索不使用对话历史推断指代，请输入独立完整的问题。")
             if request.retrieval != "bm25":
                 evidence.warnings.append(
-                    "未调用对话模型；本轮向量检索使用了已配置的 Embedding 服务。"
+                    "未调用语言模型；本轮检索使用了服务器向量模型。"
                     if embedding is None
-                    else f"未调用对话模型；本轮向量检索用你的 {embedding.label} Key 调用了 {embedding.model}。"
+                    else f"未调用语言模型；本轮检索用你的 {embedding.label} API Key 调用了向量模型 {embedding.model}。"
                 )
         elif request.mode == "retrieve":
             # The rag retrieval step on its own: same scope, numbering and trace. The
@@ -486,7 +486,7 @@ class ChatEngine:
             if request.history:
                 evidence.warnings.append(BROWSER_HISTORY_WARNING)
             if not sources:
-                answer = "当前知识库没有足够依据回答这个问题。请导入相关资料，或调整检索关键词。"
+                answer = "当前知识库没有足够依据回答这个问题。可以换一种问法；如果缺少相关文档，需要先导入。"
             else:
                 answer = ""
                 browser_prompt, notes = build_browser_prompt(request.message, sources)
@@ -530,7 +530,7 @@ class ChatEngine:
             sources = evidence.register(chunks)
             evidence.record("search_knowledge", "检索知识库", query, retrieval_start, len(sources))
             if not sources:
-                answer = "当前知识库没有足够依据回答这个问题。请导入相关资料，或调整检索关键词。"
+                answer = "当前知识库没有足够依据回答这个问题。可以换一种问法；如果缺少相关文档，需要先导入。"
             else:
                 try:
                     response = await invoke_model(
@@ -594,12 +594,12 @@ class ChatEngine:
                 ) from exc
             except ToolCallLimitExceededError:
                 answer = (
-                    "Agent 已达到工具调用上限，尚未形成完整回答。请缩小问题范围，或切换普通 RAG。"
+                    "Agent 已达到工具调用上限，尚未形成完整回答。请缩小问题范围，或切换到 RAG。"
                 )
                 evidence.warnings.append("执行因工具预算中止；已保留取得的证据和已知模型用量。")
             except GraphRecursionError:
-                answer = "Agent 已达到执行步数上限，尚未形成可验证的完整回答。请缩小问题范围，或切换普通 RAG。"
-                evidence.warnings.append("执行因步数限制中止；已保留本轮取得的资料片段。")
+                answer = "Agent 已达到执行步数上限，尚未形成可验证的完整回答。请缩小问题范围，或切换到 RAG。"
+                evidence.warnings.append("执行因步数限制中止；已保留本轮取得的文档片段。")
         if browser_prompt is not None:
             # No answer exists yet: the browser generates it and applies the citation
             # checks to its own text, using the notes carried in the prompt.

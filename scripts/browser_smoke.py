@@ -68,7 +68,7 @@ def main():
                 ),
             )
             page.goto(args.url, wait_until="networkidle")
-            expect(page.locator("#model-status-title")).to_contain_text("本地检索可用")
+            expect(page.locator("#model-status")).to_contain_text("本地检索可用")
             expect(page.locator("#mode-search")).to_have_attribute("aria-selected", "true")
             expect(page.locator("[data-document-count]").first).to_have_text(
                 str(before["documents"])
@@ -79,7 +79,8 @@ def main():
             # Real search and per-turn citation navigation.
             page.locator('[data-prompt*="Agentic RAG"]').click()
             page.locator("#send-button").click()
-            expect(page.locator(".chat-turn .answer-text")).to_contain_text("未调用语言模型")
+            expect(page.locator(".chat-turn .answer-disclaimer")).to_contain_text("未调用语言模型")
+            expect(page.locator(".chat-turn .answer-text")).to_contain_text("匹配片段")
             expect(page.locator(".source-card")).to_have_count(4)
             page.locator(".citation-link").first.click()
             expect(page.locator(".source-card").first).to_have_attribute("open", "")

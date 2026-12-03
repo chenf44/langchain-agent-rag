@@ -130,14 +130,14 @@ def resolve_embedding(
     """
     if visitor is not None and not settings.visitor_embeddings_allowed:
         raise VisitorEmbeddingRefused(
-            "此实例未开启“用我的 Key 生成向量”；请把「向量模型」改为“不使用向量”或服务器向量模型"
+            "此实例未开启“用我的 API Key 生成向量”；请把「向量模型」改为“不使用”或“服务器向量模型”"
         )
     if mode == "bm25":
         return None
     if visitor is None:
         if mode not in settings.retrieval_modes:
             raise EmbeddingUnavailable(
-                "当前未配置该检索方式；请选择 BM25，或先在「向量模型」中选择一个向量模型"
+                "当前不能使用该检索方式；请改用关键词检索，或先在「向量模型」中选择一个向量模型"
             )
         return None
     return EmbeddingChoice.for_request(settings, visitor.provider, visitor.model, visitor.api_key)
@@ -178,7 +178,9 @@ def create_embeddings(settings: Settings) -> Embeddings:
             base_url=settings.ollama_base_url,
             client_kwargs={"timeout": settings.model_timeout},
         )
-    raise RetrievalError("尚未配置 Embedding；请使用 BM25，或在本地配置独立的 Embedding 服务")
+    raise RetrievalError(
+        "服务器尚未配置向量模型；请改用关键词检索，或在「向量模型」中选择一个向量模型"
+    )
 
 
 def valid_vector(vector: list[float], dimensions: int | None = None) -> bool:
@@ -330,7 +332,7 @@ class Retriever:
                 if len(values) != len(batch) or not all(
                     valid_vector(value, expected) for value in values
                 ):
-                    raise RetrievalError("Embedding 服务返回的向量数量或维度不一致")
+                    raise RetrievalError("向量模型服务返回的向量数量或维度不一致")
                 entries = {chunk["id"]: value for chunk, value in zip(batch, values, strict=True)}
                 # Stored batch by batch: a later failure or timeout keeps what is done.
                 await asyncio.to_thread(self.store.cache_vectors, index.fingerprint, entries)
@@ -380,7 +382,7 @@ class Retriever:
     async def _query_vector(index: _VectorIndex, embedder: Embeddings, query: str) -> list[float]:
         vector = await embedder.aembed_query(query)
         if not valid_vector(vector):
-            raise RetrievalError("Embedding 服务返回了无效的查询向量")
+            raise RetrievalError("向量模型服务返回了无效的查询向量")
         if index.dimensions not in (None, len(vector)):
             # Cached vectors no longer match the model's output; re-read or re-embed them.
             index.reset()
@@ -458,7 +460,9 @@ class Retriever:
         if mode not in ("bm25", "vector", "hybrid") or (
             embedding is None and mode not in self.settings.retrieval_modes
         ):
-            raise EmbeddingUnavailable("所选检索方式尚未配置；请先设置 Embedding 或选择 BM25")
+            raise EmbeddingUnavailable(
+                "所选检索方式需要向量模型；请先选择向量模型，或改用关键词检索"
+            )
         snapshot = await self._latest()
         entries, indices = self._scoped(snapshot, document_ids)
         if not entries:

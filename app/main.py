@@ -52,8 +52,9 @@ from app.store import KnowledgeStore
 logger = logging.getLogger("zhiyu")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_COOKIE = "zhiyu_session"
-# Stands in for the signed-in user when AUTH_REQUIRED=false (single-user localhost mode).
-LOCAL_USER = User(id=0, username="本机用户", role="admin")
+# Stands in for the signed-in user when AUTH_REQUIRED=false and everyone may manage the
+# library (meant for a single-user instance; the name must not claim where it runs).
+LOCAL_USER = User(id=0, username="管理员", role="admin")
 # Anonymous visitor of an open instance that is not allowed to manage the library.
 GUEST_USER = User(id=0, username="访客", role="member")
 
@@ -186,7 +187,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (DocumentError, OSError) as exc:
                 # Existing user data must remain accessible even if optional demo seeding fails.
                 application.state.startup_notice = (
-                    "示例资料未能全部载入；已有资料可继续使用，请检查知识库容量或手动导入。"
+                    "示例文档未能全部载入；已有文档可继续使用，请检查知识库容量或手动导入。"
                 )
                 logger.warning("sample seeding skipped: %s", type(exc).__name__)
         yield
@@ -223,7 +224,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }:
             if request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse(
-                    status_code=403, content={"detail": "拒绝跨站请求；请使用本地知识库页面"}
+                    status_code=403, content={"detail": "拒绝跨站请求；请从本站页面操作"}
                 )
             if origin:
                 parsed = urlparse(origin)
@@ -298,12 +299,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         offered = [
             name
             for name, allowed in (
-                ("在浏览器运行的开源模型", settings.allow_browser_model),
+                ("浏览器模型", settings.allow_browser_model),
                 ("你自己的 API Key", settings.allow_visitor_keys),
             )
             if allowed
         ]
-        alternatives = f"也可以在工作台的“回答模型”里改用{'或'.join(offered)}。" if offered else ""
+        alternatives = (
+            f"也可以在工作台的「回答模型」中改用{'或'.join(offered)}。" if offered else ""
+        )
         return {
             "name": "知屿",
             "version": "0.3.0",
@@ -322,9 +325,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "browser_model": browser_model_status(settings),
             "embedding_models": embedding_status(settings, store.text_characters()),
             "notice": (
-                f"{settings.provider_label} 密钥已在服务端配置；尚未验证连接或余额。模型调用会发送问题、对话和选中的资料片段。"
+                f"服务器已配置 {settings.provider_label} 的 API Key；尚未验证连接或余额。使用服务器模型时，问题、对话和检索到的文档片段会发送给 {settings.provider_label}。"
                 if settings.model_configured
-                else f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索体验。"
+                else f"服务器未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索。"
                 + alternatives
             )
             + app.state.startup_notice,
@@ -424,11 +427,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except AuthenticationError as exc:
             raise HTTPException(
-                status_code=502, detail="模型或 Embedding 服务认证失败，请检查本地 API Key 后重启"
+                status_code=502,
+                detail="服务器的模型或向量模型服务认证失败；需要管理员检查服务器上的 API Key",
             ) from exc
         except RateLimitError as exc:
             raise HTTPException(
-                status_code=429, detail="模型或 Embedding 服务限流，请稍后重试并检查额度"
+                status_code=429,
+                detail="模型或向量模型服务限流，请稍后重试；管理员可检查服务器账户的额度",
             ) from exc
         except (TimeoutError, APITimeoutError, httpx.TimeoutException) as exc:
             raise HTTPException(
@@ -436,23 +441,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) from exc
         except (APIConnectionError, httpx.ConnectError, ConnectionError) as exc:
             raise HTTPException(
-                status_code=502, detail="无法连接模型或 Embedding 服务，请检查本地端点和网络"
+                status_code=502,
+                detail="服务器无法连接模型或向量模型服务，请稍后重试；管理员可检查服务地址和网络",
             ) from exc
         except OllamaResponseError as exc:
             if exc.status_code == 404:
-                detail = "Ollama 未找到嵌入模型；请先使用 ollama pull 安装 OLLAMA_EMBEDDING_MODEL 配置的模型"
+                detail = "Ollama 中没有找到向量模型；需要管理员用 ollama pull 安装 OLLAMA_EMBEDDING_MODEL 指定的模型"
             elif exc.status_code == 429:
-                detail = "Ollama 嵌入服务限流，请稍后重试"
+                detail = "Ollama 向量模型服务限流，请稍后重试"
             else:
-                detail = "Ollama 嵌入请求失败，请检查服务状态和嵌入模型配置"
+                detail = "Ollama 向量模型请求失败；需要管理员检查 Ollama 服务状态和向量模型配置"
             raise HTTPException(
                 status_code=429 if exc.status_code == 429 else 502, detail=detail
             ) from exc
         except APIStatusError as exc:
             detail = (
-                "服务账户余额不足，请在相应模型平台充值后重试"
+                "服务器的模型服务账户余额不足；需要管理员充值后重试"
                 if exc.status_code == 402
-                else "模型或 Embedding 服务拒绝请求，请检查模型名、权限和配置"
+                else "模型或向量模型服务拒绝了请求；需要管理员检查服务器上的模型名称、权限和配置"
             )
             raise HTTPException(status_code=502, detail=detail) from exc
         except Exception as exc:
@@ -464,7 +470,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             raise HTTPException(
                 status_code=500,
-                detail="问答暂时失败，请检查服务端配置或稍后重试；敏感错误详情不会发送到浏览器",
+                detail="问答暂时失败，请稍后重试；错误详情只记录在服务器，不会发送到浏览器",
             ) from exc
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
