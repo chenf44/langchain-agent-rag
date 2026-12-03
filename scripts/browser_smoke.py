@@ -8,6 +8,7 @@ Uploads and then deletes ONLY its own randomly named test document.
 
 import argparse
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -184,7 +185,11 @@ def main():
             page.screenshot(path=str(args.output / "library-desktop.png"), full_page=True)
 
             page.locator('.nav-item[data-view="settings"]').click()
-            expect(page.locator("#settings-model-badge")).to_have_text("尚未配置")
+            # The badge describes the session's answer model: the server's when nothing
+            # else is offered, otherwise the visitor's key or the browser model.
+            expect(page.locator("#settings-model-badge")).to_have_text(
+                re.compile("尚未配置|待填写|浏览器模型")
+            )
             expect(page.locator("#settings-provider")).to_have_text(
                 before.get("provider_label", "DeepSeek")
             )
