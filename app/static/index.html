@@ -141,7 +141,7 @@
                   <form id="chat-form" class="composer" autocomplete="off">
                     <label for="question" class="sr-only">向知识库提问</label>
                     <textarea id="question" name="question" rows="2" maxlength="4000" placeholder="输入你的问题…" aria-describedby="composer-help composer-error" required></textarea>
-                    <div class="composer-toolbar"><button type="button" class="composer-summary" id="composer-summary" aria-controls="workspace-config"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span id="composer-summary-label">关键词检索 · 全部文档</span></button><div class="composer-send"><span class="keyboard-hint" aria-hidden="true">Enter 发送</span><button type="submit" class="button send-button" id="send-button"><span id="send-label">开始检索</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button></div></div>
+                    <div class="composer-toolbar"><button type="button" class="composer-summary" id="composer-summary" aria-controls="workspace-config"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span id="composer-summary-label">关键词检索 · 全部文档</span><span class="sr-only" id="composer-summary-more"></span></button><div class="composer-send"><span class="keyboard-hint" aria-hidden="true">Enter 发送</span><button type="submit" class="button send-button" id="send-button"><span id="send-label">开始检索</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button></div></div>
                     <p id="composer-error" class="form-error" role="alert" hidden></p>
                   </form>
                   <p class="chat-fineprint" id="composer-help">回答可能有误，请对照来源原文核对。Shift + Enter 换行；对话只保留在当前页面，刷新后清除。</p>

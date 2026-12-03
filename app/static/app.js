@@ -1119,7 +1119,8 @@
   function updateComposerSummary() {
     const scope = state.scope === 'selected' ? `已选 ${state.selectedDocuments.size} 篇文档` : '全部文档';
     assign('composer-summary-label', `${retrievalLabels[state.retrieval]} · ${scope}`);
-    byId('composer-summary').setAttribute('aria-label', `检索设置：${retrievalLabels[state.retrieval]}，${scope}，返回 ${byId('top-k').value} 个片段。打开工作台配置`);
+    // The visible text stays the start of the accessible name; the rest is for screen readers.
+    assign('composer-summary-more', `返回 ${byId('top-k').value} 个片段。打开工作台配置`);
   }
   // ---- One-column layouts: the configuration panel opens from the top of the workbench ----
   // Below the conversation it would be a long scroll away from a first-time visitor who has

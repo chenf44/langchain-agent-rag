@@ -21,7 +21,7 @@ TOOL_INFO = [
     },
     {
         "name": "list_documents",
-        "label": "浏览资料目录",
+        "label": "浏览文档目录",
         "description": "查看已导入的文档清单",
         "required": False,
     },

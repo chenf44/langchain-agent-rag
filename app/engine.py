@@ -349,7 +349,7 @@ def make_tools(
             return "工具调用预算已用完，请停止调用。"
         start = time.perf_counter()
         docs = store.list_documents(request.document_ids)
-        evidence.record("list_documents", "浏览资料目录", "当前允许访问的文档", start, len(docs))
+        evidence.record("list_documents", "浏览文档目录", "当前允许访问的文档", start, len(docs))
         return json.dumps(
             {
                 "documents": [
@@ -433,7 +433,7 @@ class ChatEngine:
         if request.document_ids:
             existing_ids = {doc["id"] for doc in self.store.list_documents(request.document_ids)}
             if existing_ids != set(request.document_ids):
-                raise ValueError("所选文档已被删除或不存在，请刷新资料库后重试")
+                raise ValueError("所选文档已被删除或不存在，请刷新文档列表后重试")
         evidence = RunEvidence()
         usage: dict[str, int] = {}
         browser_prompt = None

@@ -176,7 +176,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def require_admin(user: User = Depends(current_user)) -> User:
         if not user.is_admin:
-            raise HTTPException(status_code=403, detail="只有管理员可以导入或删除资料")
+            raise HTTPException(status_code=403, detail="只有管理员可以导入或删除文档")
         return user
 
     @asynccontextmanager

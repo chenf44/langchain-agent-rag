@@ -21,7 +21,7 @@ Internal implementation contract for frontend/backend collaboration. All URLs ar
   "tools": [
     {"name":"search_knowledge","label":"检索知识库","description":"按问题检索相关片段","required":true},
     {"name":"read_chunk","label":"阅读上下文","description":"读取相邻片段以补足上下文","required":false},
-    {"name":"list_documents","label":"浏览资料目录","description":"查看已导入的文档清单","required":false}
+    {"name":"list_documents","label":"浏览文档目录","description":"查看已导入的文档清单","required":false}
   ],
   "limits": {"upload_mb":10,"top_k":8},
   "visitor_keys": {
@@ -145,8 +145,8 @@ Failures of the call made with the visitor's key return one fixed message per cl
 |---|---|---|---|
 | authentication | 401, 403 | 502 | `你填写的 {label} API Key 未通过认证；请检查密钥是否完整、是否属于 {label}，以及账户状态。` |
 | quota or rate limit | 429, 402 | 429 | `{label} 提示额度不足或请求过于频繁；请检查你的账户余额和速率限制后重试。` |
-| model not found | 404 | 502 | `{label} 找不到所填模型，或你的 Key 无权使用它；请检查模型名称，或留空使用默认模型。` |
-| timeout | provider timeout | 504 | `{label} 响应超时；请稍后重试，或缩小问题与资料范围。` |
+| model not found | 404 | 502 | `{label} 找不到所填模型，或你的 API Key 无权使用它；请检查模型名称，或留空使用默认模型。` |
+| timeout | provider timeout | 504 | `{label} 响应超时；请稍后重试，或缩小问题与检索范围。` |
 | other | anything else, including connection errors | 502 | `{label} 未能完成这次请求；请稍后重试或更换模型。服务商返回的详情不会转发到浏览器。` |
 
 A failure of the Embedding service during the same request is not attributed to the visitor's answer key: the server's embedder keeps the ordinary messages, and a visitor's embedding key has its own table below.
@@ -164,8 +164,8 @@ Lets a visitor run `vector` / `hybrid` retrieval with their own embedding key, i
 - All three fields are required and any other field (`base_url`, `dimensions`, ...) is rejected. An unknown provider or model, a malformed key or an extra field returns 422 whose `detail` names `visitor_embedding` (or the field) only, never the value.
 - Independent of `visitor_key`: a request may carry either, both or neither. The page sends the same OpenAI key in both objects when the visitor's answer provider is OpenAI; the server does not copy one into the other.
 - With `retrieval: "bm25"` the object is accepted and not used: no embedder is built and no provider is contacted. The page only sends it with `vector` / `hybrid`.
-- `vector` / `hybrid` without `visitor_embedding` use the server's embedder; when the server has none the request returns 400 `当前未配置该检索方式；请选择 BM25，或先在「向量模型」中选择一个向量模型`.
-- `ALLOW_VISITOR_EMBEDDINGS=false` (or unset while `ALLOW_VISITOR_KEYS=false`): any request carrying `visitor_embedding`, in any mode and with any `retrieval`, returns 403 `此实例未开启“用我的 Key 生成向量”；请把「向量模型」改为“不使用向量”或服务器向量模型`.
+- `vector` / `hybrid` without `visitor_embedding` use the server's embedder; when the server has none the request returns 400 `当前不能使用该检索方式；请改用关键词检索，或先在「向量模型」中选择一个向量模型`.
+- `ALLOW_VISITOR_EMBEDDINGS=false` (or unset while `ALLOW_VISITOR_KEYS=false`): any request carrying `visitor_embedding`, in any mode and with any `retrieval`, returns 403 `此实例未开启“用我的 API Key 生成向量”；请把「向量模型」改为“不使用”或“服务器向量模型”`.
 - Login, the chat semaphore (429 when full), the request timeout (504) and the agent budgets apply unchanged.
 
 Vectors are cached per fingerprint `provider:official endpoint:model` (never the key), in the `embeddings` table and in one in-memory index per fingerprint, next to the server's own. A later visitor who picks the same model pays only for embedding the question; a server configured with the same official model shares the cache. The first search with a model embeds every chunk of the selected scope that has no vector yet, 32 chunks per call, storing each batch as it completes. That work may use at most 80% of `REQUEST_TIMEOUT`, counted from the start of the request; the query embedding itself is not held to it. Background embedding after an upload uses only the server's embedder.
@@ -176,10 +176,10 @@ Failures of the embedding call made with the visitor's key return one fixed mess
 |---|---|---|---|
 | authentication | 401, 403 | 502 | `向量模型：用于生成向量的 {label} API Key 未通过认证；请检查它是否完整、是否属于 {label}，以及账户状态。` |
 | quota or rate limit | 429, 402 | 429 | `向量模型：{label} 提示额度不足或请求过于频繁，向量没有全部生成；已完成的部分已缓存，请检查账户余额和速率限制后重试。` |
-| model not found | 404 | 502 | `向量模型：{label} 找不到 {model}，或你的 Key 无权使用它；请换一个向量模型，或改用 BM25。` |
-| timeout | provider timeout | 504 | `向量模型：{label} 的 Embedding 接口响应超时；已完成的部分已缓存，请稍后重试。` |
-| other | anything else, including connection errors | 502 | `向量模型：{label} 的 Embedding 接口未能完成这次请求；请稍后重试，或改用 BM25。服务商返回的详情不会转发到浏览器。` |
-| not finished in one request | embedding budget used up | 504 | `向量模型：资料较多，这次请求的时限内只为 {done} / {total} 个片段生成了向量（{label} {model}），已缓存；请再次发送同一问题继续，或在「检索范围」中少选几篇文档。` |
+| model not found | 404 | 502 | `向量模型：{label} 找不到 {model}，或你的 API Key 无权使用它；请换一个向量模型，或改用关键词检索。` |
+| timeout | provider timeout | 504 | `向量模型：{label} 的向量接口响应超时；已完成的部分已缓存，请稍后重试。` |
+| other | anything else, including connection errors | 502 | `向量模型：{label} 的向量接口未能完成这次请求；请稍后重试，或改用关键词检索。服务商返回的详情不会转发到浏览器。` |
+| not finished in one request | embedding budget used up | 504 | `向量模型：文档较多，这次请求的时限内只为 {done} / {total} 个片段生成了向量（{label} {model}），已缓存；请再次发送同一问题继续，或在「检索范围」中少选几篇文档。` |
 
 Vectors of a wrong count or dimension are refused and not cached (502 `Embedding 服务返回的向量数量或维度不一致`), as for the server's embedder. In `search` mode a successful vector search with a visitor's key adds the warning `未调用对话模型；本轮向量检索用你的 OpenAI Key 调用了 {model}。`.
 
@@ -201,7 +201,7 @@ Response: the usual shape with `mode: "retrieve"`, `model: null`, `usage: {}`, e
     "truncated_sources": [],
     "unverified_marker": "[来源未验证]",
     "unknown_citation_warning": "模型生成了不存在的引用编号，已标记为“来源未验证”。",
-    "uncited_warning": "浏览器小模型没有在回答中标注来源编号；请对照下方列出的检索片段核对，不能视为已验证的回答依据。"
+    "uncited_warning": "浏览器模型没有在回答中标注来源编号；请对照下方列出的检索片段核对，不能视为已验证的回答依据。"
   }
 }
 ```
@@ -226,4 +226,4 @@ default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsa
 
 ## Interface direction
 
-Chinese local single-user app, brand 知屿 / KNOWLEDGE STUDIO. Warm off-white workspace, deep teal/charcoal navigation rail, restrained mint accent, clear typography, roomy cards. Three functional views: 问答工作台, 文档资料库, 连接与设置. Main workspace: heading + honest model/local status; modes Agent / RAG / 本地检索; tool/retrieval config, real document stats; conversation and helpful starter prompts; source evidence panel or per-message source cards with readable original text; actual tool execution details. A header upload button opens real file picker. Settings explain local `.env` and never ask for API secrets; the only key input is the visitor's own key in the workbench's 回答模型 control (type=password, autocomplete off, kept in memory unless the visitor opts into `localStorage`). Empty/error/loading states, keyboard accessible forms/dialogs, mobile layout. All icons/assets local or inline. No npm/build process required for app UI.
+Chinese knowledge-base app, brand 知屿; runs as a private team instance or a public read-only demo, so the page never claims that data is local. No taglines: each view has one plain title. Warm off-white workspace, deep teal/charcoal navigation rail, restrained mint accent, clear typography, roomy cards. Three functional views: 问答工作台, 文档资料库, 连接与设置. Main workspace: a one-line status of what answers this session; modes Agent / RAG / 本地检索; tool/retrieval config, real document stats; conversation and helpful starter prompts; source evidence panel or per-message source cards with readable original text; actual tool execution details. A header upload button opens real file picker. Settings show what is in use to everyone and explain the server's `.env` to administrators only (collapsed), and never ask for API secrets; the only key input is the visitor's own key in the workbench's 回答模型 control (type=password, autocomplete off, kept in memory unless the visitor opts into `localStorage`). Empty/error/loading states, keyboard accessible forms/dialogs, mobile layout. All icons/assets local or inline. No npm/build process required for app UI.
