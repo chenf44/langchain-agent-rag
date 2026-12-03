@@ -30,6 +30,31 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ![知屿本地知识工作台](<docs/images/workspace-desktop.png>)
 
+### 团队版：账号与权限（`team` 分支）
+
+团队版默认**必须登录**才能使用。第一次启动前，在项目目录创建第一个管理员（密码在隐藏提示里输入，不会出现在命令历史中）：
+
+```bash
+uv run python -m scripts.manage_users add 你的用户名 --admin
+```
+
+| 角色 | 能做什么 |
+|---|---|
+| 管理员 `admin` | 提问、浏览和预览资料；导入、删除资料，载入示例 |
+| 成员 `member` | 提问、浏览和预览资料（导入、删除按钮不显示，服务器也会拒绝） |
+
+日常账号管理（目前只在服务器终端操作，网页端管理后续再加）：
+
+```bash
+uv run python -m scripts.manage_users add 张三              # 新建成员
+uv run python -m scripts.manage_users list                  # 查看全部账号
+uv run python -m scripts.manage_users role 张三 admin        # 改角色
+uv run python -m scripts.manage_users passwd 张三            # 重置密码，并让其已有登录失效
+uv run python -m scripts.manage_users disable 张三           # 停用，并让其立即退出
+```
+
+密码用 scrypt 加盐哈希保存；会话放在 HttpOnly Cookie 里，数据库只存令牌摘要，默认 7 天有效（`SESSION_DAYS`）。同一账号在同一来源连续输错 5 次密码会被锁定 10 分钟。系统会阻止停用或降级最后一个可用的管理员。通过 HTTPS 提供服务时，请设置 `SESSION_COOKIE_SECURE=true`。只给自己在本机用时，可以设 `AUTH_REQUIRED=false` 回到单用户模式。
+
 ## 2. 接入 OpenAI 官方 API
 
 在 [OpenAI API 平台](https://platform.openai.com/api-keys) 创建你自己的 API Key，并在平台检查 API 计费与模型访问权限；不要把 ChatGPT 网页登录当作此项目的 API 凭据。
@@ -173,6 +198,7 @@ uv run ruff check app tests scripts
 uv run ruff format --check app tests scripts
 uv run python -m scripts.evaluate_retrieval
 # 另一个终端先启动服务，再执行浏览器验收；需要本机 Google Chrome。
+# 该脚本不会登录：请对一个 AUTH_REQUIRED=false 的独立测试实例运行。
 uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
 ```
 
@@ -198,7 +224,7 @@ uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
 
 ## 8. 安全与生产化边界
 
-- 默认仅监听回环地址；Host 校验与跨站写请求阻断不能替代登录鉴权。
+- 默认仅监听回环地址。团队版已有账号登录和管理员 / 成员两种角色；还没有按文档划分的访问权限（ACL）和操作审计日志。
 - Agent 工具只读且只面向知识库；文档和模型输出按文本安全渲染，不执行其中脚本。
 - 提示注入不能靠一条提示词彻底消除；此处依赖窄工具权限、来源范围和密钥隔离共同降低影响。
 - 文档正文、向量以及 SQLite 文件未加密。请使用系统磁盘保护，限制项目目录访问，备份前确认内容与授权。

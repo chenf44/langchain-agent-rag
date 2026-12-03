@@ -19,6 +19,7 @@
     uploads: [], nextUploadId: 1, uploadRunning: false, seedBusy: false,
     previewRequest: 0, previewController: null,
     confirmAction: null, confirmBusy: false,
+    user: null, authRequired: true,
   };
   const dialogTriggers = new Map();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -134,6 +135,8 @@
   }
 
   async function api(path, options = {}, timeoutMs = 25000) {
+    // skipAuthRedirect: sign-in calls handle 401 themselves instead of reopening the login screen.
+    const { skipAuthRedirect = false, ...requestOptions } = options;
     const controller = new AbortController();
     const externalSignal = options.signal;
     let timedOut = false;
@@ -144,7 +147,7 @@
     const headers = new Headers(options.headers || {});
     headers.set('Accept', 'application/json');
     try {
-      const response = await fetch(path, { ...options, headers, credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+      const response = await fetch(path, { ...requestOptions, headers, credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
       let result;
       try { result = await response.json(); }
       catch (parseError) {
@@ -158,6 +161,7 @@
         if (!detail && Array.isArray(result?.detail)) detail = result.detail.map(item => text(item?.msg)).filter(Boolean).join('；');
         const error = new Error(detail || `请求未完成（HTTP ${response.status}），请检查配置后重试。`);
         error.status = response.status;
+        if (response.status === 401 && !skipAuthRedirect) showLogin('登录已过期，请重新登录。');
         throw error;
       }
       return result;
@@ -178,6 +182,101 @@
 
   function postJSON(path, payload, options = {}, timeoutMs) {
     return api(path, { ...options, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, timeoutMs);
+  }
+
+  const roleLabels = { admin: '管理员', member: '成员' };
+  function isAdmin() { return state.user?.role === 'admin'; }
+
+  function loginError(message) {
+    const element = byId('login-error');
+    element.textContent = message || '';
+    element.hidden = !message;
+  }
+
+  async function showLogin(message = '') {
+    $$('dialog[open]').forEach(dialog => dialog.close());
+    document.body.classList.remove('is-booting');
+    document.body.classList.add('is-signed-out');
+    byId('login-screen').hidden = false;
+    loginError(message);
+    const username = byId('login-username');
+    if (state.user && !username.value) username.value = state.user.username;
+    (username.value ? byId('login-password') : username).focus();
+    try {
+      const authState = await api('/api/auth/state', { skipAuthRedirect: true });
+      byId('login-setup').hidden = authState?.has_users !== false;
+    } catch {
+      byId('login-setup').hidden = true;
+    }
+  }
+
+  function signedIn(user) {
+    // Never show one person's conversation to the next person who signs in on this browser.
+    if (state.user && state.user.id !== user.id) {
+      window.location.reload();
+      return;
+    }
+    state.user = user;
+    document.body.classList.remove('is-booting', 'is-signed-out');
+    document.body.classList.toggle('is-member', !isAdmin());
+    byId('login-screen').hidden = true;
+    const role = roleLabels[user.role] || user.role;
+    assign('user-name', user.username);
+    assign('user-role', role);
+    assign('user-avatar', Array.from(user.username)[0]?.toUpperCase() || '知');
+    byId('user-menu').setAttribute('aria-label', `当前用户：${user.username}（${role}）`);
+    byId('logout-button').hidden = !state.authRequired;
+    byId('user-menu').hidden = false;
+    renderLibrary();
+    Promise.all([loadStatus(), loadDocuments()]);
+  }
+
+  async function submitLogin(event) {
+    event.preventDefault();
+    const username = byId('login-username').value.trim();
+    const password = byId('login-password').value;
+    if (!username || !password) {
+      loginError('请输入用户名和密码。');
+      return;
+    }
+    const submit = byId('login-submit');
+    submit.disabled = true;
+    submit.setAttribute('aria-busy', 'true');
+    loginError('');
+    try {
+      const result = await postJSON('/api/auth/login', { username, password }, { skipAuthRedirect: true });
+      byId('login-password').value = '';
+      state.authRequired = true;
+      signedIn(result.user);
+    } catch (error) {
+      loginError(errorMessage(error));
+      byId('login-password').select();
+    } finally {
+      submit.disabled = false;
+      submit.removeAttribute('aria-busy');
+    }
+  }
+
+  async function logout() {
+    try {
+      await api('/api/auth/logout', { method: 'POST', skipAuthRedirect: true });
+    } catch (error) {
+      toast(errorMessage(error), true);
+      return;
+    }
+    window.location.reload();
+  }
+
+  async function boot() {
+    byId('login-form').addEventListener('submit', submitLogin);
+    byId('logout-button').addEventListener('click', logout);
+    try {
+      const result = await api('/api/auth/me', { skipAuthRedirect: true });
+      state.authRequired = result.auth_required !== false;
+      signedIn(result.user);
+    } catch (error) {
+      showLogin(error.status === 401 ? '' : errorMessage(error));
+    }
   }
 
   function showView(view, { updateHash = true, focus = true } = {}) {
@@ -475,7 +574,7 @@
     } else if (!state.documentsLoaded) {
       preview.append(node('p', '', '正在读取本地资料…'));
     } else if (!state.documents.length) {
-      preview.append(node('p', '', '这里还没有资料。导入文件，或载入一组示例。'));
+      preview.append(node('p', '', isAdmin() ? '这里还没有资料。导入文件，或载入一组示例。' : '这里还没有资料。请联系管理员导入。'));
     } else {
       state.documents.slice(0, 3).forEach(doc => {
         const item = button(documentTitle(doc), 'preview-document', () => openPreview(doc.id), 'file');
@@ -551,7 +650,8 @@
     }
     if (!state.documents.length) {
       const empty = node('div', 'empty-state');
-      empty.append(icon('library'), node('h3', '', '知识的第一座小岛，等你来建'), node('p', '', '导入一份文档，或载入示例资料开始体验。'), button('载入示例资料', 'button button-secondary', seedDocuments, 'sparkles'));
+      if (isAdmin()) empty.append(icon('library'), node('h3', '', '知识的第一座小岛，等你来建'), node('p', '', '导入一份文档，或载入示例资料开始体验。'), button('载入示例资料', 'button button-secondary', seedDocuments, 'sparkles'));
+      else empty.append(icon('library'), node('h3', '', '资料库还是空的'), node('p', '', '管理员导入资料后，这里会出现团队共享的文档。'));
       surface.append(empty);
       return;
     }
@@ -610,7 +710,9 @@
       dateCell.title = formatDate(doc.created_at, true);
       const actionsCell = node('td');
       const actions = node('div', 'document-actions');
-      actions.append(iconButton(`预览 ${documentTitle(doc)}`, 'eye', () => openPreview(doc.id)), iconButton(`删除 ${documentTitle(doc)}`, 'trash', () => confirmDelete(doc), 'delete-document'));
+      actions.append(iconButton(`预览 ${documentTitle(doc)}`, 'eye', () => openPreview(doc.id)));
+      // Members cannot delete; the server enforces this too, the button is only hidden for clarity.
+      if (isAdmin()) actions.append(iconButton(`删除 ${documentTitle(doc)}`, 'trash', () => confirmDelete(doc), 'delete-document'));
       actionsCell.append(actions);
       row.append(nameCell, countCell, dateCell, actionsCell);
       body.append(row);
@@ -685,7 +787,7 @@
       return;
     }
     if (state.documentsLoaded && !state.documents.length) {
-      composerError('知识库还是空的。请先导入文件，或点击「载入示例资料」，再来提问。');
+      composerError(isAdmin() ? '知识库还是空的。请先导入文件，或点击「载入示例资料」，再来提问。' : '知识库还是空的。请联系管理员导入资料后再来提问。');
       return;
     }
     if (state.scope === 'selected' && !state.selectedDocuments.size) {
@@ -1333,5 +1435,5 @@
   renderTools();
   renderScope();
   updateComposer();
-  Promise.all([loadStatus(), loadDocuments()]);
+  boot();
 })();

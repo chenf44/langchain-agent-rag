@@ -1191,3 +1191,43 @@ code { font-size: .95em; color: #7e9960; padding: 1px 4px; border-radius: 4px; b
   .chat-card { border: 0; }
   .answer-text, .source-excerpt { color: #000; }
 }
+
+/* ---------- Team edition: sign-in, current user and role-based controls ---------- */
+.is-booting .app-shell, .is-signed-out .app-shell, .is-signed-out .skip-link { display: none; }
+/* Members can read and ask; importing, seeding and deleting are admin-only (also enforced by the server). */
+.is-member [data-admin-only], .is-member [data-upload-picker], .is-member [data-seed], .is-member .empty-library-callout { display: none !important; }
+
+.login-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 32px 18px; background: radial-gradient(circle at 18% 8%, var(--mint-light), transparent 52%), radial-gradient(circle at 85% 90%, var(--sand), transparent 45%), var(--canvas); }
+.login-card { width: min(400px, 100%); display: flex; flex-direction: column; gap: 16px; padding: 36px 32px 28px; background: var(--paper); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 18px 50px rgba(24, 63, 56, .08); }
+.login-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; color: var(--teal-dark); }
+.login-mark { display: flex; width: 44px; height: 44px; align-items: center; justify-content: center; border-radius: 13px; background: var(--teal-dark); color: var(--mint-bright); }
+.login-mark .icon { width: 28px; height: 28px; stroke-width: 1.9; }
+.login-wordmark { display: flex; flex-direction: column; }
+.login-wordmark strong { font-size: 22px; letter-spacing: 2px; line-height: 1.2; font-weight: 650; }
+.login-wordmark .brand-period { color: #5d9a75; }
+.login-wordmark > span { font-size: 8px; letter-spacing: 1.7px; color: var(--faint); margin-top: 4px; }
+.login-card h1 { font-family: var(--serif); font-size: 24px; font-weight: 600; color: var(--ink); }
+.login-subtitle { margin-top: -8px; color: var(--muted); }
+.login-setup { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: 12px; background: var(--sand); font-size: 13px; }
+.login-setup strong { color: var(--warning); }
+.login-setup code { display: block; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; user-select: all; }
+.login-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ink); }
+.login-field input { height: 44px; padding: 0 14px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--paper); color: var(--ink); font-size: 14px; font-weight: 400; transition: border-color .18s ease; }
+.login-field input:focus-visible { border-color: #72a58b; }
+.login-error { padding: 10px 12px; border-radius: 10px; background: var(--danger-bg); color: var(--danger); font-size: 13px; }
+.login-submit { min-height: 44px; margin-top: 4px; font-size: 14px; }
+.login-footnote { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--faint); font-size: 12px; }
+.login-footnote .icon { width: 14px; height: 14px; }
+
+.user-menu { display: flex; align-items: center; gap: 10px; }
+.user-meta { display: flex; flex-direction: column; line-height: 1.25; }
+.user-meta strong { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--ink); }
+.user-meta small { font-size: 10px; color: var(--muted); }
+.user-logout { color: var(--muted); }
+.user-logout:hover { color: var(--danger); }
+@media (max-width: 680px) {
+  .user-meta { display: none; }
+  /* The base layout hides the decorative avatar on phones; with accounts it shows who is signed in. */
+  .topbar .user-menu .user-avatar { display: flex; }
+  .login-card { padding: 28px 22px 22px; }
+}

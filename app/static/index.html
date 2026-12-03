@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body class="is-booting">
   <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-island" viewBox="0 0 32 32"><path d="m4 22 10-17 5 9 4-3 6 11H4Z" fill="currentColor" stroke="none"/><path d="M5 27h23"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H5l-3 2v-9.5a8.5 8.5 0 0 1 8.5-8.5h2a8.5 8.5 0 0 1 8.5 7.5Z"/><path d="M7 10h9M7 14h6"/></symbol>
@@ -47,6 +47,27 @@
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
   </svg>
 
+  <main class="login-screen" id="login-screen" aria-labelledby="login-title" hidden>
+    <form class="login-card" id="login-form" novalidate>
+      <div class="login-brand">
+        <span class="login-mark"><svg class="icon" aria-hidden="true"><use href="#i-island"/></svg></span>
+        <span class="login-wordmark"><strong>知屿<span class="brand-period">.</span></strong><span>TEAM KNOWLEDGE STUDIO</span></span>
+      </div>
+      <h1 id="login-title">登录团队知识库</h1>
+      <p class="login-subtitle">请使用管理员为你创建的账号。</p>
+      <div class="login-setup" id="login-setup" hidden>
+        <strong>还没有任何账号</strong>
+        <p>请在运行知屿的电脑上，进入项目目录执行下面的命令，创建第一个管理员：</p>
+        <code>uv run python -m scripts.manage_users add 你的用户名 --admin</code>
+      </div>
+      <label class="login-field"><span>用户名</span><input type="text" id="login-username" name="username" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="32" required></label>
+      <label class="login-field"><span>密码</span><input type="password" id="login-password" name="password" autocomplete="current-password" maxlength="128" required></label>
+      <p class="login-error" id="login-error" role="alert" hidden></p>
+      <button type="submit" class="button button-primary login-submit" id="login-submit">登录</button>
+      <p class="login-footnote"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>忘记密码请联系管理员重置。</p>
+    </form>
+  </main>
+
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <div class="app-shell">
     <aside class="sidebar" aria-label="主导航">
@@ -64,7 +85,7 @@
         <svg viewBox="0 0 170 130" fill="none"><ellipse cx="85" cy="102" rx="60" ry="18"/><path d="M26 94c21-18 99-18 121 0M19 105c33-14 106-14 134 0" stroke="currentColor" stroke-opacity=".16"/><path d="m43 91 26-47 22 30 19-19 23 36H43Z" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-opacity=".22"/><circle cx="121" cy="29" r="7" fill="currentColor" fill-opacity=".25"/><path d="M34 39v8m-4-4h8M142 63v6m-3-3h6" stroke="currentColor" stroke-opacity=".35"/></svg>
         <p>让散落的知识，<br>在这里连成一座岛。</p>
       </div>
-      <div class="sample-card">
+      <div class="sample-card" data-admin-only>
         <div class="sample-card-title"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>从一点好奇开始</span></div>
         <p>还没有准备好资料？<br>用示例文档，探索知识的连接。</p>
         <button type="button" class="sample-button" data-seed><span>载入示例资料</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
@@ -75,11 +96,15 @@
 
     <div class="main-shell">
       <header class="topbar">
-        <div class="breadcrumbs"><span>个人空间</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg><span id="breadcrumb-current">问答工作台</span></div>
+        <div class="breadcrumbs"><span>团队空间</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg><span id="breadcrumb-current">问答工作台</span></div>
         <div class="topbar-actions">
           <span class="workspace-badge"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>资料在本地管理</span>
           <button type="button" class="button button-primary button-small" data-upload-picker><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span id="header-upload-label">导入文档</span></button>
-          <span class="user-avatar" aria-label="个人工作空间">知</span>
+          <div class="user-menu" id="user-menu" hidden>
+            <span class="user-avatar" id="user-avatar" aria-hidden="true">知</span>
+            <span class="user-meta"><strong id="user-name"></strong><small id="user-role"></small></span>
+            <button type="button" class="text-button user-logout" id="logout-button">退出</button>
+          </div>
         </div>
       </header>
 
@@ -152,7 +177,7 @@
 
         <section id="view-library" class="view" aria-labelledby="library-heading" hidden>
           <div class="page-heading"><div><div class="eyebrow">A PLACE FOR EVERYTHING YOU KNOW.</div><h1 id="library-heading">给知识，一个安放之处<span class="heading-dot">.</span></h1><p>文档是答案的起点。让值得留下的内容，随时可被找到。</p></div><div class="page-count"><strong data-document-count>—</strong><span>篇资料，等待新的发现</span></div></div>
-          <section class="library-dropzone dropzone" id="library-dropzone" aria-label="导入资料，可拖放文件"><div class="dropzone-illustration"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span class="illustration-spark" aria-hidden="true">+</span></div><div class="dropzone-copy"><h2>把资料放进来，让答案长出来。</h2><p>拖放文件到这里，或选择本地文档</p><span class="format-tags"><span>Markdown</span><span>TXT</span><span>文字型 PDF</span><span class="upload-limit">单文件 ≤ <span data-upload-limit>10</span> MB</span></span></div><div class="dropzone-actions"><button type="button" class="button button-primary" data-upload-picker><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>选择文档</button><button type="button" class="text-button" data-seed>或载入示例资料<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div></section>
+          <section class="library-dropzone dropzone" id="library-dropzone" data-admin-only aria-label="导入资料，可拖放文件"><div class="dropzone-illustration"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span class="illustration-spark" aria-hidden="true">+</span></div><div class="dropzone-copy"><h2>把资料放进来，让答案长出来。</h2><p>拖放文件到这里，或选择本地文档</p><span class="format-tags"><span>Markdown</span><span>TXT</span><span>文字型 PDF</span><span class="upload-limit">单文件 ≤ <span data-upload-limit>10</span> MB</span></span></div><div class="dropzone-actions"><button type="button" class="button button-primary" data-upload-picker><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>选择文档</button><button type="button" class="text-button" data-seed>或载入示例资料<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div></section>
           <div class="library-toolbar"><div class="library-title-group"><h2>所有文档 <span class="count-badge" id="library-count">—</span></h2><button type="button" class="text-button" id="upload-history" hidden>查看导入记录</button></div><div class="library-filters"><label class="search-field"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">按文档标题或文件名筛选</span><input type="search" id="library-filter" placeholder="搜索文档标题或文件名" autocomplete="off"></label><label class="select-wrap library-type-wrap"><span class="sr-only">按格式筛选</span><select id="library-type"><option value="all">全部格式</option><option value="md">Markdown</option><option value="txt">TXT</option><option value="pdf">PDF</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></label><button type="button" class="icon-button" id="refresh-library" aria-label="刷新文档列表" title="刷新文档列表"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div></div>
           <div class="library-surface" id="library-surface" aria-live="polite"><div class="empty-state"><span class="spinner" aria-hidden="true"></span><h3>正在读取文档资料</h3><p>从本地知识库获取最新内容。</p></div></div>
           <div class="library-bottom-note"><span><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>文档在服务器本地建立索引；相同内容不会重复导入。</span><span id="library-filter-summary"></span></div>

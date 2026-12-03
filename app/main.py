@@ -5,11 +5,12 @@ import logging
 import re
 import time
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,8 +22,10 @@ from openai import (
     AuthenticationError,
     RateLimitError,
 )
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.auth import AuthStore, LoginThrottle, User
 from app.config import Settings
 from app.engine import ChatEngine, ModelNotConfigured, ModelServiceError
 from app.ingest import DocumentError, parse_document
@@ -32,6 +35,14 @@ from app.store import KnowledgeStore
 
 logger = logging.getLogger("zhiyu")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SESSION_COOKIE = "zhiyu_session"
+# Stands in for the signed-in user when AUTH_REQUIRED=false (single-user localhost mode).
+LOCAL_USER = User(id=0, username="本机用户", role="admin")
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
 
 
 def seed_samples(store: KnowledgeStore, settings: Settings) -> dict[str, int]:
@@ -105,6 +116,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store = KnowledgeStore(settings.data_dir, settings.max_documents, settings.max_total_chunks)
     retriever = Retriever(store, settings)
     engine = ChatEngine(store, retriever, settings)
+    auth = AuthStore(store)
+    throttle = LoginThrottle()
+
+    def current_user(request: Request) -> User:
+        if not settings.auth_required:
+            return LOCAL_USER
+        user = auth.user_for_token(request.cookies.get(SESSION_COOKIE, ""))
+        if user is None:
+            raise HTTPException(status_code=401, detail="请先登录")
+        return user
+
+    def require_admin(user: User = Depends(current_user)) -> User:
+        if not user.is_admin:
+            raise HTTPException(status_code=403, detail="只有管理员可以导入或删除资料")
+        return user
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -128,6 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     app.state.store = store
+    app.state.auth = auth
     app.state.engine = engine
     app.state.settings = settings
     app.state.startup_notice = ""
@@ -184,8 +211,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def index():
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/api/auth/state")
+    def auth_state():
+        # Public: lets the sign-in page explain first-run setup without exposing accounts.
+        return {"auth_required": settings.auth_required, "has_users": auth.count_users() > 0}
+
+    @app.post("/api/auth/login")
+    async def login(body: LoginRequest, request: Request, response: Response):
+        if not settings.auth_required:
+            raise HTTPException(status_code=400, detail="当前实例未启用登录")
+        client = request.client.host if request.client else "unknown"
+        if throttle.blocked(client, body.username):
+            raise HTTPException(status_code=429, detail="登录失败次数过多，请 10 分钟后再试")
+        user = await asyncio.to_thread(auth.authenticate, body.username, body.password)
+        if user is None:
+            throttle.failure(client, body.username)
+            raise HTTPException(status_code=401, detail="用户名或密码不正确")
+        throttle.success(client, body.username)
+        lifetime = timedelta(days=settings.session_days)
+        token = await asyncio.to_thread(auth.create_session, user, lifetime)
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=int(lifetime.total_seconds()),
+            httponly=True,
+            samesite="lax",
+            secure=settings.session_cookie_secure,
+            path="/",
+        )
+        return {"user": user.public()}
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request, response: Response):
+        auth.revoke_session(request.cookies.get(SESSION_COOKIE, ""))
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return {"signed_out": True}
+
+    @app.get("/api/auth/me")
+    def me(user: User = Depends(current_user)):
+        return {"user": user.public(), "auth_required": settings.auth_required}
+
     @app.get("/api/status")
-    def status():
+    def status(_user: User = Depends(current_user)):
         return {
             "name": "知屿",
             "version": "0.3.0",
@@ -209,11 +276,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/documents")
-    def documents():
+    def documents(_user: User = Depends(current_user)):
         return {"documents": store.list_documents()}
 
     @app.post("/api/documents")
-    async def upload_document(file: UploadFile = File(...)):
+    async def upload_document(file: UploadFile = File(...), _admin: User = Depends(require_admin)):
         try:
             content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
             if len(content) > settings.max_upload_mb * 1024 * 1024:
@@ -232,7 +299,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await file.close()
 
     @app.post("/api/documents/seed")
-    async def seed():
+    async def seed(_admin: User = Depends(require_admin)):
         async with app.state.import_semaphore:
             try:
                 return await asyncio.to_thread(seed_samples, store, settings)
@@ -240,7 +307,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/documents/{document_id}")
-    def document_detail(document_id: str):
+    def document_detail(document_id: str, _user: User = Depends(current_user)):
         valid_document_id(document_id)
         doc = store.get_document(document_id)
         if doc is None:
@@ -248,14 +315,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"document": doc, "chunks": store.chunks([document_id])}
 
     @app.delete("/api/documents/{document_id}")
-    def delete_document(document_id: str):
+    def delete_document(document_id: str, _admin: User = Depends(require_admin)):
         valid_document_id(document_id)
         if not store.delete_document(document_id):
             raise HTTPException(status_code=404, detail="文档不存在或已被删除")
         return {"deleted": True}
 
     @app.post("/api/chat", response_model=ChatResponse)
-    async def chat(body: ChatRequest):
+    async def chat(body: ChatRequest, _user: User = Depends(current_user)):
         if body.retrieval not in settings.retrieval_modes:
             raise HTTPException(
                 status_code=400, detail="当前未配置该检索方式，请选择 BM25 或配置 Embedding"

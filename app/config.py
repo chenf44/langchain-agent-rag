@@ -61,6 +61,13 @@ class Settings(BaseSettings):
     max_concurrent_chats: int = Field(default=4, ge=1, le=16)
     allowed_hosts: str = "127.0.0.1,localhost,[::1],testserver"
 
+    # Team edition: every API call except sign-in needs an account session.
+    # Set AUTH_REQUIRED=false only for a single-user instance bound to localhost.
+    auth_required: bool = True
+    session_days: int = Field(default=7, ge=1, le=90)
+    # Turn on when the site is served over HTTPS so the cookie is never sent in clear text.
+    session_cookie_secure: bool = False
+
     @field_validator("data_dir", "sample_dir")
     @classmethod
     def resolve_paths(cls, value: Path) -> Path:

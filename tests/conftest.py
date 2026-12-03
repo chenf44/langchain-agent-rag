@@ -24,6 +24,8 @@ def settings(tmp_path: Path) -> Settings:
         embedding_api_key="",
         embedding_provider="none",
         default_retrieval="bm25",
+        # Pre-team tests exercise single-user behaviour; tests/test_auth.py covers sign-in.
+        auth_required=False,
     )
 
 
