@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.venv/
+.cache/
+data/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+*.sqlite3*
+node_modules/
+.DS_Store

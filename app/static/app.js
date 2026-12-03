@@ -1,0 +1,1337 @@
+/* 知屿 · Vanilla, same-origin, no browser credentials and no rendered model HTML. */
+(() => {
+  'use strict';
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const byId = id => document.getElementById(id);
+  const labels = { agent: 'Agent', rag: 'RAG', search: '本地检索' };
+  const retrievalLabels = { bm25: 'BM25 · 关键词检索', vector: 'Vector · 语义检索', hybrid: 'Hybrid · 混合检索' };
+  const viewLabels = { workspace: '问答工作台', library: '文档资料库', settings: '连接与设置' };
+  const requiredTool = { name: 'search_knowledge', label: '检索知识库', description: '按问题检索相关片段', required: true };
+  const state = {
+    view: 'workspace', status: null, statusError: '', statusLoading: true,
+    documents: [], documentsLoaded: false, documentsLoading: false, documentsError: '',
+    statusRequest: 0, documentsRequest: 0,
+    mode: 'search', modeTouched: false, defaultModeChosen: false, retrieval: 'bm25', retrievalTouched: false,
+    scope: 'all', selectedDocuments: new Set(), enabledTools: new Set(), knownTools: new Set(),
+    turns: [], nextTurnId: 1, inFlight: null,
+    uploads: [], nextUploadId: 1, uploadRunning: false, seedBusy: false,
+    previewRequest: 0, previewController: null,
+    confirmAction: null, confirmBusy: false,
+  };
+  const dialogTriggers = new Map();
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  function node(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined && text !== null) element.textContent = String(text);
+    return element;
+  }
+
+  function icon(name, className = '') {
+    const element = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    element.setAttribute('class', `icon ${className}`.trim());
+    element.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', `#i-${name}`);
+    element.append(use);
+    return element;
+  }
+
+  function button(text, className, action, iconName) {
+    const element = node('button', className);
+    element.type = 'button';
+    if (iconName) element.append(icon(iconName));
+    element.append(node('span', '', text));
+    if (action) element.addEventListener('click', action);
+    return element;
+  }
+
+  function iconButton(label, iconName, action, className = '') {
+    const element = button('', `icon-button ${className}`.trim(), action, iconName);
+    element.setAttribute('aria-label', label);
+    element.title = label;
+    return element;
+  }
+
+  function text(value, fallback = '') {
+    return typeof value === 'string' ? value : fallback;
+  }
+
+  function nonnegative(value, fallback = 0) {
+    return Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : fallback;
+  }
+
+  function assign(id, value) { byId(id).textContent = String(value); }
+  function pluralCount(value) { return Math.floor(nonnegative(value)).toLocaleString('zh-CN'); }
+  function currentChatProvider() {
+    const status = state.status;
+    // Older status responses predate provider selection and always used DeepSeek.
+    const name = status?.chat_provider === 'openai' ? 'openai' : 'deepseek';
+    const openai = name === 'openai';
+    return {
+      name,
+      label: text(status?.provider_label).trim() || (openai ? 'OpenAI' : 'DeepSeek'),
+      keyEnv: text(status?.api_key_env).trim() || (openai ? 'OPENAI_API_KEY' : 'DEEPSEEK_API_KEY'),
+      defaultModel: openai ? 'gpt-6.1-terra' : 'deepseek-flash',
+    };
+  }
+  function modelConfigExample(provider) {
+    // Only public defaults and placeholders are rendered; no credential values are requested.
+    return provider.name === 'openai'
+      ? 'CHAT_PROVIDER=openai\nOPENAI_API_KEY=your_api_key_here\nOPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=gpt-6.1-terra\nOPENAI_REASONING_EFFORT=low'
+      : 'CHAT_PROVIDER=deepseek\nDEEPSEEK_API_KEY=your_api_key_here\nDEEPSEEK_BASE_URL=https://api.deepseek.com\nDEEPSEEK_MODEL=deepseek-flash';
+  }
+  function currentTools() {
+    const supplied = Array.isArray(state.status?.tools) ? state.status.tools.filter(tool => tool && typeof tool.name === 'string') : [];
+    const tools = supplied.some(tool => tool.name === requiredTool.name) ? supplied : [requiredTool, ...supplied];
+    const seen = new Set();
+    return tools.filter(tool => !seen.has(tool.name) && seen.add(tool.name));
+  }
+  function availableRetrievals() {
+    const modes = state.status?.retrieval_modes;
+    return Array.isArray(modes) && modes.some(mode => Object.hasOwn(retrievalLabels, mode))
+      ? Array.from(new Set(modes.filter(mode => Object.hasOwn(retrievalLabels, mode)))) : ['bm25'];
+  }
+  function documentTitle(doc) { return text(doc.title) || text(doc.name) || '未命名文档'; }
+  function documentType(doc) { return text(doc.type).toLowerCase().replace(/^\./, ''); }
+  function formatBytes(value) {
+    const bytes = nonnegative(value);
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1048576) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+    return `${(bytes / 1048576).toFixed(1)} MB`;
+  }
+  function formatDuration(value) {
+    const duration = nonnegative(value);
+    return duration < 1000 ? `${Math.round(duration)} ms` : `${(duration / 1000).toFixed(1)} s`;
+  }
+  function formatDate(value, long = false) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    return new Intl.DateTimeFormat('zh-CN', long
+      ? { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }
+      : { year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  }
+  function errorMessage(error) {
+    return text(error?.message) || '请求没有完成，请稍后重试。';
+  }
+  function announce(message) {
+    byId('announcer').textContent = '';
+    window.requestAnimationFrame(() => assign('announcer', message));
+  }
+  function toast(message, isError = false) {
+    const item = node('div', `toast${isError ? ' is-error' : ''}`);
+    item.setAttribute('role', isError ? 'alert' : 'status');
+    item.append(icon(isError ? 'warning' : 'check'), node('p', '', message));
+    const close = iconButton('关闭这条提示', 'close', () => item.remove());
+    item.append(close);
+    byId('toast-region').append(item);
+    // Long errors can be dismissed manually; successful transient updates expire.
+    if (!isError) window.setTimeout(() => item.remove(), 6500);
+  }
+
+  async function api(path, options = {}, timeoutMs = 25000) {
+    const controller = new AbortController();
+    const externalSignal = options.signal;
+    let timedOut = false;
+    const abort = () => controller.abort();
+    if (externalSignal?.aborted) controller.abort();
+    else externalSignal?.addEventListener('abort', abort, { once: true });
+    const timer = window.setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    const headers = new Headers(options.headers || {});
+    headers.set('Accept', 'application/json');
+    try {
+      const response = await fetch(path, { ...options, headers, credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+      let result;
+      try { result = await response.json(); }
+      catch (parseError) {
+        if (controller.signal.aborted) throw parseError;
+        const error = new Error(response.ok ? '服务器返回了无法读取的数据，请刷新后重试。' : `服务器请求失败（HTTP ${response.status}），请稍后重试。`);
+        error.status = response.status;
+        throw error;
+      }
+      if (!response.ok) {
+        let detail = text(result?.detail);
+        if (!detail && Array.isArray(result?.detail)) detail = result.detail.map(item => text(item?.msg)).filter(Boolean).join('；');
+        const error = new Error(detail || `请求未完成（HTTP ${response.status}），请检查配置后重试。`);
+        error.status = response.status;
+        throw error;
+      }
+      return result;
+    } catch (error) {
+      if (timedOut) throw new Error('等待服务器超时。服务仍可能在处理该请求；请确认服务与模型配置，再重试。');
+      if (externalSignal?.aborted) {
+        const canceled = new Error('已停止等待。服务器仍可能完成这次请求；问题已保留，可以重试。');
+        canceled.name = 'AbortError';
+        throw canceled;
+      }
+      if (error instanceof TypeError) throw new Error('暂时无法访问服务。请确认本地服务仍在运行，并检查网络后重试。');
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', abort);
+    }
+  }
+
+  function postJSON(path, payload, options = {}, timeoutMs) {
+    return api(path, { ...options, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, timeoutMs);
+  }
+
+  function showView(view, { updateHash = true, focus = true } = {}) {
+    if (!Object.hasOwn(viewLabels, view)) view = 'workspace';
+    state.view = view;
+    Object.keys(viewLabels).forEach(name => { byId(`view-${name}`).hidden = name !== view; });
+    $$('.nav-item').forEach(item => {
+      const active = item.dataset.view === view;
+      item.classList.toggle('is-active', active);
+      if (active) item.setAttribute('aria-current', 'page');
+      else item.removeAttribute('aria-current');
+    });
+    assign('breadcrumb-current', viewLabels[view]);
+    document.title = `${viewLabels[view]} · 知屿 KNOWLEDGE STUDIO`;
+    if (updateHash && window.location.hash !== `#${view}`) window.history.pushState(null, '', `#${view}`);
+    if (view === 'library') renderLibrary();
+    if (focus) {
+      const heading = byId(`${view}-heading`);
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      window.scrollTo({ top: 0, behavior: reducedMotion.matches ? 'instant' : 'smooth' });
+    }
+  }
+
+  async function loadStatus({ feedback = false } = {}) {
+    const request = ++state.statusRequest;
+    state.statusLoading = true;
+    byId('refresh-status').disabled = true;
+    byId('refresh-status').setAttribute('aria-busy', 'true');
+    updateComposer();
+    try {
+      const result = await api('/api/status');
+      if (!result || typeof result.model_configured !== 'boolean' || !Array.isArray(result.retrieval_modes)) throw new Error('配置状态格式不完整，请确认服务版本后重试。');
+      if (request !== state.statusRequest) return;
+      state.status = result;
+      state.statusError = '';
+      if (!state.defaultModeChosen) {
+        if (!state.modeTouched) state.mode = result.model_configured ? 'agent' : 'search';
+        state.defaultModeChosen = true;
+      }
+      const modes = availableRetrievals();
+      if (!state.retrievalTouched || !modes.includes(state.retrieval)) {
+        state.retrieval = modes.includes(result.default_retrieval) ? result.default_retrieval : modes[0];
+      }
+      currentTools().forEach(tool => {
+        if (!state.knownTools.has(tool.name)) {
+          state.enabledTools.add(tool.name);
+          state.knownTools.add(tool.name);
+        }
+        if (tool.required || tool.name === requiredTool.name) state.enabledTools.add(tool.name);
+      });
+      if (feedback) toast('配置状态已刷新。这里只确认配置是否存在，未验证模型连接或额度。');
+      return result;
+    } catch (error) {
+      if (request !== state.statusRequest) return;
+      state.statusError = errorMessage(error);
+      if (feedback) toast(state.statusError, true);
+      return null;
+    } finally {
+      if (request === state.statusRequest) {
+        state.statusLoading = false;
+        byId('refresh-status').disabled = false;
+        byId('refresh-status').removeAttribute('aria-busy');
+        renderStatus();
+        renderRetrieval();
+        renderTools();
+        renderMode();
+        renderStats();
+        updateComposer();
+      }
+    }
+  }
+
+  function renderStatus() {
+    const status = state.status;
+    const chatProvider = currentChatProvider();
+    const modelStatus = byId('model-status');
+    const notice = byId('status-notice');
+    modelStatus.classList.toggle('is-error', Boolean(state.statusError));
+    notice.classList.toggle('is-error', Boolean(state.statusError));
+    if (state.statusError) {
+      assign('model-status-title', '配置状态读取失败');
+      assign('model-status-detail', '服务配置未知 · 未验证模型连接');
+      notice.hidden = false;
+      assign('status-notice-text', state.statusError);
+      byId('status-notice-action').replaceChildren(document.createTextNode('重新读取'), icon('refresh'));
+    } else if (status) {
+      assign('model-status-title', status.model_configured ? `${chatProvider.label} · ${text(status.model) || chatProvider.defaultModel} · 已配置` : `${chatProvider.label} 未配置 · 本地检索可用`);
+      assign('model-status-detail', status.model_configured ? '仅确认密钥存在 · 未验证连接或额度' : 'BM25 无需 API Key · 不调用语言模型');
+      notice.hidden = status.model_configured && !text(status.notice);
+      assign('status-notice-text', text(status.notice) || (status.model_configured
+        ? `${chatProvider.label} 密钥已配置，未验证模型连接或额度。`
+        : `尚未配置 ${chatProvider.keyEnv}。可以先用本地检索，从资料原文开始探索。`));
+      byId('status-notice-action').replaceChildren(document.createTextNode('查看设置'), icon('arrow'));
+    }
+    const configured = status?.model_configured;
+    assign('settings-model-badge', state.statusError ? '读取失败' : configured ? '已配置 · 未验证' : status ? '尚未配置' : '状态未知');
+    assign('settings-provider', status ? `${chatProvider.label}${state.statusError ? ' · 上次读取' : ''}` : '尚未读取');
+    assign('settings-model-description', status ? `Agent 与 RAG 使用服务器选择的 ${chatProvider.label} 模型` : 'Agent 与 RAG 使用服务器选择的模型提供方');
+    assign('settings-model', text(status?.model, '—'));
+    assign('settings-key', state.statusError ? '本次读取失败，当前状态未知' : configured ? `${chatProvider.keyEnv} 已配置 · 密钥仅在服务器` : status ? `尚未配置 ${chatProvider.keyEnv}` : '状态未知');
+    assign('model-env-example', status ? modelConfigExample(chatProvider) : '# 尚未读取当前提供方。请刷新配置状态，或查看下方切换说明。');
+    assign('model-env-help', status
+      ? `${state.statusError ? '当前读取失败，以下依据上次取得的提供方。' : ''}这是 ${chatProvider.label} 的公开默认配置示例，不是实际密钥或完整配置。实际回答模型以上方状态为准，.env 中可使用你有权访问的模型。${chatProvider.name === 'openai' ? 'Agent 工具由服务器通过 Responses API 调用。' : ''}`
+      : '配置示例不包含实际密钥。请勿把密钥粘贴到问题或文档中。');
+    assign('settings-status-notice', state.statusError || text(status?.notice) || '本页只读取服务器配置是否存在，不测试模型连接、不查询余额，也不读取实际密钥。');
+    const provider = text(status?.embedding_provider, 'unknown');
+    assign('settings-embedding', provider === 'none' ? '未启用 · BM25 可独立使用' : provider === 'openai' ? 'OpenAI 兼容服务 · 已配置' : provider === 'ollama' ? 'Ollama · 已配置' : '尚未读取');
+    assign('settings-retrieval', status ? availableRetrievals().map(mode => ({ bm25: 'BM25', vector: 'Vector', hybrid: 'Hybrid' })[mode]).join(' / ') : '尚未读取');
+    assign('settings-version', status?.version ? `v${text(status.version)}` : '');
+    assign('sidebar-version', status?.version ? `v${text(status.version)}` : '知屿');
+    const maxMB = nonnegative(status?.limits?.upload_mb, 10) || 10;
+    $$('[data-upload-limit]').forEach(element => { element.textContent = String(maxMB); });
+  }
+
+  function renderRetrieval() {
+    const select = byId('retrieval');
+    select.replaceChildren();
+    availableRetrievals().forEach(mode => {
+      const option = node('option', '', retrievalLabels[mode]);
+      option.value = mode;
+      select.append(option);
+    });
+    select.value = state.retrieval;
+    renderRetrievalChip();
+    const maximum = Math.max(1, Math.min(8, Math.floor(nonnegative(state.status?.limits?.top_k, 8) || 8)));
+    byId('top-k').max = String(maximum);
+    if (Number(byId('top-k').value) > maximum) byId('top-k').value = String(maximum);
+    assign('top-k-output', byId('top-k').value);
+    updateRetrievalDescription();
+  }
+
+  // Short labels for the composer quick-switcher; full labels stay in the config select.
+  const retrievalShort = { bm25: '关键词', vector: '向量', hybrid: '混合' };
+  function renderRetrievalChip() {
+    assign('composer-retrieval-label', retrievalShort[state.retrieval] || '检索');
+    const menu = byId('retrieval-menu');
+    menu.replaceChildren();
+    availableRetrievals().forEach(mode => {
+      const item = node('button', 'retrieval-menu-item');
+      item.type = 'button';
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', String(mode === state.retrieval));
+      item.append(node('strong', '', retrievalLabels[mode]), node('small', '', (retrievalDescriptions[mode] || '').split('。')[0]));
+      if (mode === state.retrieval) item.classList.add('is-selected');
+      item.addEventListener('click', () => { setRetrieval(mode); closeRetrievalMenu(); byId('composer-retrieval').focus(); });
+      menu.append(item);
+    });
+  }
+  function setRetrieval(mode) {
+    if (!Object.hasOwn(retrievalLabels, mode) || state.inFlight) return;
+    state.retrieval = mode;
+    state.retrievalTouched = true;
+    const select = byId('retrieval');
+    if (select.value !== mode) select.value = mode;
+    renderRetrievalChip();
+    updateRetrievalDescription();
+    renderMode();
+  }
+  function closeRetrievalMenu() {
+    byId('retrieval-menu').hidden = true;
+    byId('composer-retrieval').setAttribute('aria-expanded', 'false');
+  }
+  function toggleRetrievalMenu() {
+    const menu = byId('retrieval-menu');
+    const willOpen = menu.hidden;
+    menu.hidden = !willOpen;
+    byId('composer-retrieval').setAttribute('aria-expanded', String(willOpen));
+    if (willOpen) {
+      const first = $('.retrieval-menu-item', menu);
+      if (first) first.focus();
+    }
+  }
+
+  const retrievalDescriptions = {
+    bm25: '按词语相关性寻找片段，无需向量模型。',
+    vector: '通过 Embedding 服务按语义检索。首次建立向量缓存可能较慢。',
+    hybrid: '结合 BM25 与向量检索；会调用所配置的 Embedding 服务。',
+  };
+  function updateRetrievalDescription() {
+    assign('retrieval-description', retrievalDescriptions[state.retrieval]);
+  }
+
+  function setMode(mode, manual = true) {
+    if (!Object.hasOwn(labels, mode) || state.inFlight) return;
+    state.mode = mode;
+    if (manual) state.modeTouched = true;
+    hideComposerError();
+    renderMode();
+    renderTools();
+    updateComposer();
+  }
+
+  function renderMode() {
+    $$('[data-mode]').forEach(tab => {
+      const active = tab.dataset.mode === state.mode;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      tab.disabled = Boolean(state.inFlight);
+    });
+    byId('chat-panel').setAttribute('aria-labelledby', `mode-${state.mode}`);
+    const vector = state.retrieval !== 'bm25';
+    const descriptions = {
+      agent: '让 Agent 按需调用工具，查找资料并给出带引用的回答。',
+      rag: '先检索相关资料，再由模型基于片段生成回答。',
+      search: vector ? '检索资料原文，不调用语言模型；当前会使用 Embedding 服务。' : '直接检索文档原文，不调用语言模型。',
+    };
+    assign('mode-description', descriptions[state.mode]);
+    assign('mode-caption', state.mode === 'search' ? (vector ? '使用向量服务' : '无需 API Key') : '需要模型配置');
+    const warning = byId('mode-warning');
+    const needsModel = state.mode !== 'search' && state.status && !state.status.model_configured;
+    warning.hidden = !needsModel;
+    if (needsModel) {
+      const provider = currentChatProvider();
+      warning.textContent = `${labels[state.mode]} 当前使用 ${provider.label}，需要在服务器 .env 中配置 ${provider.keyEnv}。当前尚未配置，不会发起模型调用；可切换「本地检索」先查看原文。`;
+    }
+    assign('tools-caption', state.mode === 'agent' ? '按需调用' : '仅 Agent 使用');
+  }
+
+  function renderTools() {
+    const container = byId('tool-controls');
+    container.replaceChildren();
+    const tools = currentTools();
+    tools.forEach((tool, index) => {
+      const required = Boolean(tool.required) || tool.name === requiredTool.name;
+      const row = node('label', 'tool-row');
+      row.title = text(tool.description);
+      const glyph = node('span', 'tool-glyph');
+      glyph.append(icon(({ search_knowledge: 'search', read_chunk: 'book', list_documents: 'library' })[tool.name] || 'sliders'));
+      const content = node('span', 'tool-label');
+      content.append(node('strong', '', text(tool.label) || tool.name), node('small', '', text(tool.description)));
+      const input = node('input', 'tool-switch');
+      input.type = 'checkbox';
+      input.id = `tool-toggle-${index}`;
+      input.checked = required || state.enabledTools.has(tool.name);
+      input.disabled = required || state.mode !== 'agent' || Boolean(state.inFlight) || !state.status;
+      input.setAttribute('aria-label', `${text(tool.label) || tool.name}${required ? '，必需工具' : ''}`);
+      input.addEventListener('change', () => {
+        if (input.checked) state.enabledTools.add(tool.name);
+        else state.enabledTools.delete(tool.name);
+      });
+      row.append(glyph, content);
+      if (required) row.append(node('span', 'tool-required', '必需'));
+      row.append(input);
+      container.append(row);
+    });
+  }
+
+  async function loadDocuments({ feedback = false } = {}) {
+    const request = ++state.documentsRequest;
+    state.documentsLoading = true;
+    byId('refresh-library').disabled = true;
+    byId('library-surface').setAttribute('aria-busy', 'true');
+    if (!state.documentsLoaded) renderLibrary();
+    try {
+      const result = await api('/api/documents');
+      if (!result || !Array.isArray(result.documents)) throw new Error('文档列表格式不完整，请稍后重试。');
+      if (request !== state.documentsRequest) return;
+      state.documents = result.documents.filter(doc => doc && typeof doc.id === 'string');
+      state.documentsLoaded = true;
+      state.documentsError = '';
+      const existing = new Set(state.documents.map(doc => doc.id));
+      state.selectedDocuments.forEach(id => { if (!existing.has(id)) state.selectedDocuments.delete(id); });
+      if (feedback) toast(`文档列表已刷新，共 ${state.documents.length} 篇资料。`);
+      return result;
+    } catch (error) {
+      if (request !== state.documentsRequest) return;
+      state.documentsError = errorMessage(error);
+      if (feedback) toast(state.documentsError, true);
+      return null;
+    } finally {
+      if (request === state.documentsRequest) {
+        state.documentsLoading = false;
+        byId('refresh-library').disabled = false;
+        byId('library-surface').removeAttribute('aria-busy');
+        renderLibrary();
+        renderStats();
+        renderScope();
+        updateComposer();
+      }
+    }
+  }
+
+  function renderStats() {
+    const documents = state.documentsLoaded ? state.documents.length : state.status?.documents;
+    const chunks = state.documentsLoaded ? state.documents.reduce((sum, doc) => sum + nonnegative(doc.chunks), 0) : state.status?.chunks;
+    $$('[data-document-count]').forEach(element => { element.textContent = documents === undefined ? '—' : pluralCount(documents); });
+    $$('[data-chunk-count]').forEach(element => { element.textContent = chunks === undefined ? '—' : pluralCount(chunks); });
+    byId('empty-library-callout').hidden = !state.documentsLoaded || state.documents.length > 0;
+    const preview = byId('knowledge-preview');
+    preview.replaceChildren();
+    if (state.documentsError) {
+      preview.append(node('p', '', '暂时无法更新资料列表。'), button('重新读取', 'text-button', () => loadDocuments({ feedback: true }), 'refresh'));
+    } else if (!state.documentsLoaded) {
+      preview.append(node('p', '', '正在读取本地资料…'));
+    } else if (!state.documents.length) {
+      preview.append(node('p', '', '这里还没有资料。导入文件，或载入一组示例。'));
+    } else {
+      state.documents.slice(0, 3).forEach(doc => {
+        const item = button(documentTitle(doc), 'preview-document', () => openPreview(doc.id), 'file');
+        item.title = documentTitle(doc);
+        preview.append(item);
+      });
+      if (state.documents.length > 3) preview.append(node('p', '', `还有 ${state.documents.length - 3} 篇资料，前往资料库查看`));
+    }
+  }
+
+  function renderScope() {
+    const selected = state.scope === 'selected';
+    $$('input[name="scope-mode"]').forEach(input => {
+      input.checked = input.value === state.scope;
+      input.disabled = Boolean(state.inFlight);
+    });
+    const container = byId('scope-list');
+    container.replaceChildren();
+    container.hidden = !selected;
+    if (selected) {
+      if (!state.documentsLoaded) container.append(node('p', 'scope-empty', '尚未读取文档列表，请先刷新资料库。'));
+      else if (!state.documents.length) container.append(node('p', 'scope-empty', '尚无可选文档，请先导入资料。'));
+      state.documents.forEach(doc => {
+        const row = node('label', 'scope-document');
+        const input = node('input');
+        input.type = 'checkbox';
+        input.checked = state.selectedDocuments.has(doc.id);
+        input.disabled = Boolean(state.inFlight);
+        input.addEventListener('change', () => {
+          if (input.checked) state.selectedDocuments.add(doc.id);
+          else state.selectedDocuments.delete(doc.id);
+          updateScopeSummary();
+          hideComposerError();
+        });
+        row.append(input, node('span', '', documentTitle(doc)));
+        container.append(row);
+      });
+    }
+    updateScopeSummary();
+  }
+
+  function updateScopeSummary() {
+    const selected = state.scope === 'selected';
+    const label = selected ? `已选 ${state.selectedDocuments.size} 篇` : '全部文档';
+    assign('scope-summary', label);
+    assign('composer-scope-label', label);
+    assign('scope-help', selected
+      ? state.selectedDocuments.size ? '只在勾选的文档中检索。' : '请至少勾选一篇文档；不会自动扩大到全部资料。'
+      : '检索知识库中的所有文档。');
+  }
+
+  function renderLibrary() {
+    const surface = byId('library-surface');
+    surface.replaceChildren();
+    assign('library-count', state.documentsLoaded ? state.documents.length : '—');
+    assign('library-filter-summary', '');
+    if (!state.documentsLoaded && state.documentsLoading) {
+      const empty = node('div', 'empty-state');
+      empty.append(node('span', 'spinner'), node('h3', '', '正在读取文档资料'), node('p', '', '从本地知识库获取最新内容。'));
+      surface.append(empty);
+      return;
+    }
+    if (state.documentsError && !state.documentsLoaded) {
+      const empty = node('div', 'empty-state');
+      empty.append(icon('warning'), node('h3', '', '资料列表暂时没有回应'), node('p', '', state.documentsError), button('重新读取', 'button button-secondary', () => loadDocuments({ feedback: true }), 'refresh'));
+      surface.append(empty);
+      return;
+    }
+    if (state.documentsError) {
+      const warning = node('div', 'notice is-error');
+      warning.append(icon('warning'), node('p', '', `刷新失败，下方保留上次读取的列表。${state.documentsError}`));
+      surface.append(warning);
+    }
+    if (!state.documents.length) {
+      const empty = node('div', 'empty-state');
+      empty.append(icon('library'), node('h3', '', '知识的第一座小岛，等你来建'), node('p', '', '导入一份文档，或载入示例资料开始体验。'), button('载入示例资料', 'button button-secondary', seedDocuments, 'sparkles'));
+      surface.append(empty);
+      return;
+    }
+    const query = byId('library-filter').value.trim().toLocaleLowerCase('zh-CN');
+    const type = byId('library-type').value;
+    const filtered = state.documents.filter(doc =>
+      (!query || `${documentTitle(doc)} ${text(doc.name)}`.toLocaleLowerCase('zh-CN').includes(query)) &&
+      (type === 'all' || documentType(doc) === type)
+    );
+    assign('library-filter-summary', `显示 ${filtered.length} / ${state.documents.length} 篇`);
+    if (!filtered.length) {
+      const empty = node('div', 'empty-state');
+      empty.append(icon('search'), node('h3', '', '没有找到匹配的文档'), node('p', '', '试试其他关键词，或更改文件格式筛选。'), button('清除筛选', 'button button-secondary', () => {
+        byId('library-filter').value = '';
+        byId('library-type').value = 'all';
+        renderLibrary();
+        byId('library-filter').focus();
+      }));
+      surface.append(empty);
+      return;
+    }
+    const table = node('table', 'library-table');
+    const caption = node('caption', 'sr-only', '文档资料列表，导入日期使用浏览器本地时区');
+    const colgroup = node('colgroup');
+    for (let index = 0; index < 4; index++) colgroup.append(node('col'));
+    const head = node('thead');
+    const headRow = node('tr');
+    ['文档名称', '片段 / 大小', '导入日期', '操作'].forEach(label => {
+      const cell = node('th', '', label);
+      cell.scope = 'col';
+      headRow.append(cell);
+    });
+    head.append(headRow);
+    const body = node('tbody');
+    filtered.forEach(doc => {
+      const row = node('tr');
+      const nameCell = node('td');
+      const documentCell = node('div', 'document-cell');
+      const typeIcon = node('span', `document-type-icon type-${['md', 'txt', 'pdf'].includes(documentType(doc)) ? documentType(doc) : 'md'}`);
+      typeIcon.setAttribute('aria-hidden', 'true');
+      typeIcon.append(icon('file'), node('span', '', documentType(doc).toUpperCase() || 'DOC'));
+      const nameWrap = node('div', 'document-name-wrap');
+      const title = button(documentTitle(doc), 'document-title', () => openPreview(doc.id));
+      title.title = `预览：${documentTitle(doc)}`;
+      const name = node('span', 'document-name');
+      if (doc.is_sample) name.append(node('span', 'sample-label', '示例'));
+      name.append(document.createTextNode(text(doc.name)));
+      name.title = text(doc.name);
+      nameWrap.append(title, name);
+      documentCell.append(typeIcon, nameWrap);
+      nameCell.append(documentCell);
+      const countCell = node('td');
+      countCell.append(node('span', 'cell-primary', `${pluralCount(doc.chunks)} 片段`), node('span', 'cell-secondary', formatBytes(doc.size)));
+      const dateCell = node('td');
+      dateCell.append(node('span', 'cell-primary', formatDate(doc.created_at)), node('span', 'cell-secondary', '本地索引'));
+      dateCell.title = formatDate(doc.created_at, true);
+      const actionsCell = node('td');
+      const actions = node('div', 'document-actions');
+      actions.append(iconButton(`预览 ${documentTitle(doc)}`, 'eye', () => openPreview(doc.id)), iconButton(`删除 ${documentTitle(doc)}`, 'trash', () => confirmDelete(doc), 'delete-document'));
+      actionsCell.append(actions);
+      row.append(nameCell, countCell, dateCell, actionsCell);
+      body.append(row);
+    });
+    table.append(caption, colgroup, head, body);
+    surface.append(table);
+  }
+
+  function hideComposerError() {
+    byId('composer-error').hidden = true;
+    assign('composer-error', '');
+  }
+  function composerError(message) {
+    assign('composer-error', message);
+    byId('composer-error').hidden = false;
+    announce(message);
+  }
+  function updateComposer() {
+    const busy = Boolean(state.inFlight);
+    byId('chat-form').setAttribute('aria-busy', String(busy));
+    byId('question').disabled = busy;
+    byId('send-button').disabled = busy || !byId('question').value.trim() || (!state.status && state.statusLoading);
+    assign('send-label', busy ? '请求中' : state.mode === 'search' ? '开始检索' : '发送问题');
+    byId('new-chat').disabled = busy || !state.turns.length;
+    byId('retrieval').disabled = busy || !state.status;
+    byId('top-k').disabled = busy;
+    $$('[data-prompt]').forEach(element => { element.disabled = busy; });
+    $$('[data-mode]').forEach(element => { element.disabled = busy; });
+    $$('input[name="scope-mode"], #scope-list input').forEach(element => { element.disabled = busy; });
+    byId('composer-scope').disabled = busy;
+    byId('composer-retrieval').disabled = busy;
+    if (busy) closeRetrievalMenu();
+    byId('welcome').hidden = Boolean(state.turns.length);
+  }
+  function fillQuestion(question) {
+    if (state.inFlight) return;
+    byId('question').value = question;
+    hideComposerError();
+    updateComposer();
+    byId('question').focus();
+    resizeQuestion();
+  }
+  function resizeQuestion() {
+    const input = byId('question');
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(190, Math.max(62, input.scrollHeight))}px`;
+  }
+
+  function scrollToTurn(turn) {
+    if (state.view !== 'workspace' || !turn.element?.isConnected) return;
+    const scroller = byId('conversation-scroll');
+    const relativeTop = turn.element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+    scroller.scrollTo({ top: Math.max(0, relativeTop - 12), behavior: reducedMotion.matches ? 'instant' : 'smooth' });
+  }
+
+  async function submitQuestion() {
+    if (state.inFlight) return;
+    const message = byId('question').value.trim();
+    if (!message) { byId('question').focus(); return; }
+    hideComposerError();
+    if (message.length > 4000) {
+      composerError('单次问题最多支持 4000 个字符，请缩短问题后再试。');
+      return;
+    }
+    if (!state.status) {
+      composerError(state.statusLoading ? '正在读取配置，请稍候再试。' : '尚未取得服务器配置。请点击上方「重新读取」，确认服务状态后再试。');
+      return;
+    }
+    if (state.mode !== 'search' && !state.status.model_configured) {
+      const provider = currentChatProvider();
+      composerError(`${labels[state.mode]} 当前使用 ${provider.label}，需要服务器端 ${provider.keyEnv}。当前没有配置，也没有发起模型请求。请到「连接与设置」了解配置方式，或切换「本地检索」。`);
+      return;
+    }
+    if (state.documentsLoaded && !state.documents.length) {
+      composerError('知识库还是空的。请先导入文件，或点击「载入示例资料」，再来提问。');
+      return;
+    }
+    if (state.scope === 'selected' && !state.selectedDocuments.size) {
+      composerError('已选择「指定文档」，请至少勾选一篇资料，或改回「全部文档」。');
+      byId('scope-details').open = true;
+      return;
+    }
+    // Retain complete, recent user/assistant pairs within the server's history budget.
+    const history = [];
+    let historyLength = 0;
+    for (const previous of state.turns.filter(turn => turn.response).reverse()) {
+      const answer = text(previous.response.answer);
+      const pairLength = previous.message.length + answer.length;
+      if (!answer || answer.length > 16000 || history.length + 2 > 12 || historyLength + pairLength > 32000) break;
+      history.unshift({ role: 'user', content: previous.message }, { role: 'assistant', content: answer });
+      historyLength += pairLength;
+    }
+    const tools = currentTools().filter(tool => tool.required || tool.name === requiredTool.name || state.enabledTools.has(tool.name)).map(tool => tool.name);
+    const payload = {
+      message, mode: state.mode, retrieval: state.retrieval,
+      top_k: Number(byId('top-k').value),
+      document_ids: state.scope === 'selected' ? Array.from(state.selectedDocuments) : [],
+      tools: Array.from(new Set([requiredTool.name, ...tools])), history,
+    };
+    const turn = { id: state.nextTurnId++, message, request: payload, response: null, error: '', pending: true, element: null };
+    const controller = new AbortController();
+    const requestState = { turnId: turn.id, controller, started: Date.now(), timer: null };
+    state.inFlight = requestState;
+    state.modeTouched = true;
+    state.turns.push(turn);
+    renderTurn(turn);
+    renderTools();
+    updateComposer();
+    scrollToTurn(turn);
+    announce(state.mode === 'search' ? '正在向服务器请求真实检索结果。' : '请求已发出，正在等待模型和工具返回，可能需要一到两分钟。');
+    requestState.timer = window.setInterval(() => {
+      const elapsed = byId(`turn-${turn.id}-elapsed`);
+      if (elapsed) elapsed.textContent = `已等待 ${Math.floor((Date.now() - requestState.started) / 1000)} 秒`;
+    }, 1000);
+    try {
+      const response = await postJSON('/api/chat', payload, { signal: controller.signal }, 180000);
+      if (!response || typeof response.answer !== 'string' || !Array.isArray(response.sources) || !Array.isArray(response.steps)) throw new Error('回答数据不完整，无法展示可信的结果。问题已保留，请重试。');
+      turn.response = response;
+      byId('question').value = '';
+      resizeQuestion();
+      announce(`${labels[response.mode] || labels[turn.request.mode]}已完成，返回 ${response.sources.length} 个来源。可在本轮回答下方核对原文。`);
+    } catch (error) {
+      turn.error = errorMessage(error);
+      turn.canceled = error.name === 'AbortError';
+      composerError(`${turn.error} 输入内容已保留。`);
+    } finally {
+      window.clearInterval(requestState.timer);
+      turn.pending = false;
+      state.inFlight = null;
+      renderTurn(turn);
+      renderTools();
+      updateComposer();
+      scrollToTurn(turn);
+      if (state.view === 'workspace' && !byId('question').disabled) byId('question').focus({ preventScroll: true });
+    }
+  }
+
+  function renderTurn(turn) {
+    if (!turn.element) {
+      turn.element = node('article', 'chat-turn');
+      turn.element.id = `turn-${turn.id}`;
+      turn.element.setAttribute('aria-label', `第 ${turn.id} 轮对话`);
+      byId('turn-list').append(turn.element);
+    }
+    const element = turn.element;
+    element.replaceChildren();
+    const question = node('div', 'turn-question');
+    question.append(node('div', 'question-bubble', turn.message), node('span', 'turn-avatar', '我'));
+    const header = node('div', 'answer-header');
+    const avatar = node('span', 'answer-avatar');
+    avatar.append(icon('island'));
+    const responseMode = Object.hasOwn(labels, turn.response?.mode) ? turn.response.mode : turn.request.mode;
+    header.append(avatar, node('span', 'answer-brand', '知屿'), node('span', 'answer-mode', labels[responseMode]));
+    if (turn.response) {
+      const duration = node('span', 'answer-duration');
+      duration.append(icon('clock'), document.createTextNode(formatDuration(turn.response.duration_ms)));
+      header.append(duration);
+    }
+    element.append(question, header);
+    if (turn.pending) {
+      const pending = node('div', 'request-progress');
+      const content = node('div');
+      content.append(node('strong', '', turn.request.mode === 'search' ? '正在检索你的资料…' : '请求已发出，等待真实回答…'));
+      content.append(node('p', '', turn.request.mode === 'search'
+        ? '结果返回后会展示检索片段与记录；向量首次索引可能较慢。'
+        : '模型与工具可能需要 1–2 分钟。这里只展示实际返回的结果，不模拟执行过程。'));
+      const elapsed = node('span', 'request-time', '已等待 0 秒');
+      elapsed.id = `turn-${turn.id}-elapsed`;
+      content.append(elapsed);
+      const stop = button('停止等待', 'text-button', () => {
+        if (state.inFlight?.turnId === turn.id) state.inFlight.controller.abort();
+      }, 'stop');
+      stop.title = '停止浏览器等待，不保证服务器立即停止处理';
+      content.append(stop);
+      pending.append(node('span', 'spinner'), content);
+      element.append(pending);
+      return;
+    }
+    if (turn.error) {
+      const error = node('div', 'request-error');
+      const title = node('h3');
+      title.append(icon(turn.canceled ? 'info' : 'warning'), document.createTextNode(turn.canceled ? '已停止等待' : '这次请求没有完成'));
+      const actions = node('div', 'request-error-actions');
+      const retry = button('用当前配置重试', 'text-button', () => {
+        if (state.inFlight) return;
+        fillQuestion(turn.message);
+        submitQuestion();
+      }, 'refresh');
+      actions.append(retry, button('查看连接与设置', 'text-button', () => showView('settings'), 'arrow'));
+      error.append(title, node('p', '', turn.error), actions);
+      element.append(error);
+      return;
+    }
+    if (!turn.response) return;
+    const response = turn.response;
+    const sources = response.sources.filter(source => source && typeof source === 'object');
+    const sourceElements = new Map();
+    const sourceCards = sources.map((source, index) => {
+      const card = createSourceCard(turn, source, index);
+      if (typeof source.id === 'string') sourceElements.set(source.id, card);
+      return card;
+    });
+    if (responseMode === 'search') {
+      const disclaimer = node('div', 'answer-disclaimer');
+      disclaimer.append(icon('search'), node('span', '', turn.request.retrieval === 'bm25'
+        ? '本地检索结果 · 未调用语言模型。以下是检索到的原文，不是模型生成的回答。'
+        : '检索结果 · 未调用语言模型。当前检索使用了服务器配置的 Embedding 服务。'));
+      element.append(disclaimer);
+    }
+    const answer = node('div', 'answer-text');
+    if (responseMode === 'search' && sources.length) {
+      // Only the generated source label is clickable. Literal [Sx] inside document
+      // text remains untouched, so a source cannot manufacture its own citations.
+      answer.append(node('p', '', `找到 ${sources.length} 个匹配片段。未调用语言模型；以下为原文摘录，可点击来源编号查看完整上下文。`));
+      sources.forEach(source => {
+        const excerpt = node('div', 'search-result-row');
+        const heading = node('div', 'search-result-heading');
+        appendCitedText(heading, `[${source.id}]`, sourceElements);
+        heading.append(node('strong', '', text(source.title) || text(source.name)));
+        const original = text(source.text);
+        excerpt.append(heading, node('p', '', original.slice(0, 220) + (original.length > 220 ? '…' : '')));
+        answer.append(excerpt);
+      });
+    } else if (responseMode === 'search') {
+      answer.textContent = response.answer;
+    } else {
+      appendCitedText(answer, response.answer, sourceElements);
+    }
+    element.append(answer);
+    if (Array.isArray(response.warnings)) response.warnings.filter(warning => typeof warning === 'string').forEach(warning => {
+      element.append(node('p', 'response-warning', warning));
+    });
+    if (response.steps.length) element.append(createTrace(response.steps, responseMode));
+    else element.append(node('p', 'source-note', '服务器未返回可观察的工具或检索记录；本页不会补造执行步骤。'));
+    if (sources.length) {
+      const section = node('section', 'source-section');
+      section.setAttribute('aria-label', '这轮回答的来源与原文');
+      const sectionHead = node('div', 'source-section-head');
+      sectionHead.append(icon('book'), node('h3', '', '回到原文'), node('span', '', `${sources.length} 个来源`));
+      const expand = button('展开全部', 'text-button', () => {
+        const shouldOpen = sourceCards.some(card => !card.open);
+        sourceCards.forEach(card => { card.open = shouldOpen; });
+        expand.textContent = shouldOpen ? '收起全部' : '展开全部';
+      });
+      sectionHead.append(expand);
+      section.append(sectionHead, ...sourceCards, node('p', 'source-note', '来源编号仅属于本轮回答。「已引用」只表示回答使用了该编号，不保证每个结论都正确。分数是检索排序分数，不是置信度。'));
+      element.append(section);
+    } else {
+      element.append(node('p', 'source-note', '本轮没有返回可核对的来源。可换一种问法、扩大文档范围，或先导入相关资料。'));
+    }
+    const meta = node('div', 'turn-meta');
+    meta.append(node('span', '', turn.request.retrieval.toUpperCase()), node('span', '', responseMode === 'search' ? '未调用语言模型' : text(response.model, '服务器模型')));
+    if (response.usage && Number.isFinite(Number(response.usage.input_tokens)) && Number.isFinite(Number(response.usage.output_tokens))) {
+      meta.append(node('span', '', `输入 ${pluralCount(response.usage.input_tokens)} / 输出 ${pluralCount(response.usage.output_tokens)} tokens`));
+    }
+    const copy = button('复制内容', 'text-button copy-answer', async () => {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('当前浏览器未开放剪贴板权限，请直接选择回答文字复制。');
+        await navigator.clipboard.writeText(response.answer);
+        toast('已复制这轮回答内容。');
+      } catch (error) { toast(errorMessage(error), true); }
+    }, 'copy');
+    meta.append(copy);
+    element.append(meta);
+  }
+
+  function appendCitedText(target, content, sourceElements) {
+    const expression = /\[(S\d+)\]/g;
+    let previous = 0;
+    for (const match of content.matchAll(expression)) {
+      target.append(document.createTextNode(content.slice(previous, match.index)));
+      const source = sourceElements.get(match[1]);
+      if (source) {
+        const link = node('a', 'citation-link', match[1]);
+        link.href = `#${source.id}`;
+        link.setAttribute('aria-label', `查看本轮来源 ${match[1]} 的原文`);
+        link.addEventListener('click', event => {
+          event.preventDefault();
+          source.open = true;
+          source.classList.add('is-highlighted');
+          $('summary', source).focus({ preventScroll: true });
+          source.scrollIntoView({ behavior: reducedMotion.matches ? 'instant' : 'smooth', block: 'nearest' });
+          window.setTimeout(() => source.classList.remove('is-highlighted'), 2600);
+        });
+        target.append(link);
+      } else target.append(document.createTextNode(match[0]));
+      previous = match.index + match[0].length;
+    }
+    target.append(document.createTextNode(content.slice(previous)));
+  }
+
+  function createTrace(steps, mode) {
+    const details = node('details', 'trace-details');
+    const summary = node('summary');
+    summary.append(icon(mode === 'agent' ? 'sliders' : 'search'), node('span', '', `${mode === 'agent' ? '工具执行记录' : '检索执行记录'} · ${steps.length} 项`), icon('chevron-down', 'trace-arrow'));
+    const list = node('ol', 'trace-list');
+    steps.forEach(step => {
+      if (!step || typeof step !== 'object') return;
+      const item = node('li');
+      const heading = node('div', 'trace-step-head');
+      heading.append(node('strong', '', text(step.label) || text(step.name) || '执行记录'));
+      if (step.duration_ms !== undefined) heading.append(node('span', '', formatDuration(step.duration_ms)));
+      if (step.count !== undefined) heading.append(node('span', '', `${pluralCount(step.count)} 项结果`));
+      item.append(heading);
+      let detail = text(step.detail);
+      if (!detail && step.detail && typeof step.detail === 'object') detail = JSON.stringify(step.detail, null, 2);
+      if (detail) item.append(node('p', 'trace-detail', detail));
+      list.append(item);
+    });
+    details.append(summary, node('p', 'trace-hint', '来自服务器的可观察工具 / 检索活动，不是模型思维链。'), list);
+    return details;
+  }
+
+  function createSourceCard(turn, source, index) {
+    const card = node('details', 'source-card');
+    card.id = `turn-${turn.id}-source-${index + 1}`;
+    card.open = index === 0;
+    const summary = node('summary');
+    summary.append(node('span', 'source-id', text(source.id) || `来源 ${index + 1}`), node('span', 'source-title', text(source.title) || text(source.name) || '文档片段'));
+    if (source.cited) summary.append(node('span', 'source-cited', '已引用'));
+    summary.append(icon('chevron-down'));
+    const body = node('div', 'source-body');
+    const metadata = node('div', 'source-metadata');
+    metadata.append(node('span', '', text(source.name)), node('span', '', `片段 ${Math.floor(nonnegative(source.chunk_index)) + 1}`));
+    if (source.page !== null && source.page !== undefined) metadata.append(node('span', '', `第 ${source.page} 页`));
+    if (typeof source.score === 'number' && Number.isFinite(source.score)) metadata.append(node('span', '', `检索分数 ${source.score.toFixed(3)}`));
+    body.append(metadata, node('blockquote', 'source-excerpt', text(source.text, '服务器未返回原文。')));
+    if (typeof source.document_id === 'string') body.append(button('阅读整篇文档', 'text-button source-open-document', () => openPreview(source.document_id, text(source.chunk_id)), 'book'));
+    card.append(summary, body);
+    return card;
+  }
+
+  function openDialog(id) {
+    const dialog = byId(id);
+    if (dialog.open) return;
+    const trigger = document.activeElement;
+    $$('dialog[open]').forEach(open => closeDialog(open.id));
+    dialogTriggers.set(dialog, trigger);
+    dialog.showModal();
+  }
+  function closeDialog(id) {
+    const dialog = byId(id);
+    if (id === 'confirm-dialog' && state.confirmBusy) return;
+    if (dialog.open) dialog.close();
+  }
+
+  async function openPreview(id, highlightChunkId = '') {
+    if (typeof id !== 'string' || !id) return;
+    state.previewController?.abort();
+    const request = ++state.previewRequest;
+    const controller = new AbortController();
+    state.previewController = controller;
+    assign('preview-title', '文档预览');
+    assign('preview-meta', '正在读取服务器保存的原文片段…');
+    const body = byId('preview-body');
+    body.replaceChildren();
+    const loading = node('div', 'empty-state');
+    loading.append(node('span', 'spinner'), node('h3', '', '正在打开资料'));
+    body.append(loading);
+    body.setAttribute('aria-busy', 'true');
+    openDialog('preview-dialog');
+    try {
+      const result = await api(`/api/documents/${encodeURIComponent(id)}`, { signal: controller.signal });
+      if (request !== state.previewRequest || !byId('preview-dialog').open) return;
+      if (!result?.document || !Array.isArray(result.chunks)) throw new Error('文档内容格式不完整，请稍后重试。');
+      assign('preview-title', documentTitle(result.document));
+      assign('preview-meta', `${text(result.document.name)} · ${formatBytes(result.document.size)} · ${result.chunks.length} 个片段`);
+      body.replaceChildren();
+      let highlight;
+      result.chunks.forEach((chunk, index) => {
+        const section = node('section', 'preview-chunk');
+        const label = `片段 ${Math.floor(nonnegative(chunk.index, index)) + 1}${chunk.page !== null && chunk.page !== undefined ? ` · 第 ${chunk.page} 页` : ''}`;
+        section.append(node('h3', 'preview-chunk-heading', label), node('div', 'preview-chunk-text', text(chunk.text)));
+        if (highlightChunkId && chunk.id === highlightChunkId) {
+          section.classList.add('is-highlighted');
+          highlight = section;
+        }
+        body.append(section);
+      });
+      if (!result.chunks.length) body.append(node('p', 'field-help', '这份文档没有可展示的文本片段。'));
+      body.scrollTop = 0;
+      if (highlight) window.requestAnimationFrame(() => highlight.scrollIntoView({ block: 'start', behavior: 'instant' }));
+    } catch (error) {
+      if (request !== state.previewRequest || error.name === 'AbortError') return;
+      body.replaceChildren();
+      const empty = node('div', 'empty-state');
+      empty.append(icon('warning'), node('h3', '', error.status === 404 ? '这份文档已不在资料库中' : '暂时无法打开资料'), node('p', '', errorMessage(error)));
+      if (error.status !== 404) empty.append(button('重新打开', 'button button-secondary', () => openPreview(id, highlightChunkId), 'refresh'));
+      body.append(empty);
+      assign('preview-meta', '没有取得文档原文');
+    } finally {
+      if (request === state.previewRequest) body.removeAttribute('aria-busy');
+    }
+  }
+
+  function confirmDelete(doc) {
+    assign('confirm-title', '确认删除这份文档？');
+    assign('confirm-description', `「${documentTitle(doc)}」将从知识库及检索索引中移除。\n此操作无法撤销，但你可以重新导入原文件。已有对话中的引用快照会保留。`);
+    byId('confirm-glyph').replaceChildren(icon('trash'));
+    assign('confirm-action', '确认删除');
+    byId('confirm-action').className = 'button button-danger';
+    byId('confirm-error').hidden = true;
+    state.confirmAction = async () => {
+      const result = await api(`/api/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' });
+      if (result?.deleted !== true) throw new Error('服务器没有确认删除成功，请刷新资料库核对后重试。');
+      toast(`已删除「${documentTitle(doc)}」。`);
+      await Promise.all([loadDocuments(), loadStatus()]);
+    };
+    openDialog('confirm-dialog');
+  }
+
+  function confirmNewChat() {
+    if (state.inFlight || !state.turns.length) return;
+    assign('confirm-title', '开启一段新的探索？');
+    assign('confirm-description', '当前对话和输入草稿会从页面清除，无法恢复。文档资料与检索配置不受影响。');
+    byId('confirm-glyph').replaceChildren(icon('plus'));
+    assign('confirm-action', '开始新对话');
+    byId('confirm-action').className = 'button button-primary';
+    byId('confirm-error').hidden = true;
+    state.confirmAction = async () => {
+      state.turns = [];
+      byId('turn-list').replaceChildren();
+      byId('question').value = '';
+      hideComposerError();
+      updateComposer();
+      resizeQuestion();
+      byId('conversation-scroll').scrollTop = 0;
+      announce('已开始新对话，文档和检索配置已保留。');
+    };
+    openDialog('confirm-dialog');
+  }
+
+  async function performConfirmation() {
+    if (!state.confirmAction || state.confirmBusy) return;
+    state.confirmBusy = true;
+    const action = byId('confirm-action');
+    const previousLabel = action.textContent;
+    $$('button', byId('confirm-dialog')).forEach(element => { element.disabled = true; });
+    action.textContent = '正在处理…';
+    byId('confirm-error').hidden = true;
+    byId('confirm-dialog').setAttribute('aria-busy', 'true');
+    let completed = false;
+    try {
+      await state.confirmAction();
+      completed = true;
+    } catch (error) {
+      assign('confirm-error', errorMessage(error));
+      byId('confirm-error').hidden = false;
+    } finally {
+      state.confirmBusy = false;
+      $$('button', byId('confirm-dialog')).forEach(element => { element.disabled = false; });
+      action.textContent = previousLabel;
+      byId('confirm-dialog').removeAttribute('aria-busy');
+      if (completed) {
+        closeDialog('confirm-dialog');
+        if (!state.turns.length && state.view === 'workspace') byId('question').focus({ preventScroll: true });
+      } else action.focus();
+    }
+  }
+
+  async function seedDocuments() {
+    if (state.seedBusy) return;
+    state.seedBusy = true;
+    $$('[data-seed]').forEach(element => { element.disabled = true; element.setAttribute('aria-busy', 'true'); });
+    announce('正在载入示例资料，相同内容不会重复导入。');
+    try {
+      const result = await api('/api/documents/seed', { method: 'POST' }, 60000);
+      if (!Number.isFinite(result?.added) || !Number.isFinite(result?.skipped)) throw new Error('服务器未返回完整的导入结果，请刷新资料库核对。');
+      toast(`示例资料已处理：新增 ${result.added} 篇，${result.skipped} 篇已存在，未重复导入。`);
+      await Promise.all([loadDocuments(), loadStatus()]);
+    } catch (error) { toast(errorMessage(error), true); }
+    finally {
+      state.seedBusy = false;
+      $$('[data-seed]').forEach(element => { element.disabled = false; element.removeAttribute('aria-busy'); });
+    }
+  }
+
+  function enqueueFiles(files) {
+    if (!files.length) return;
+    const maxMB = nonnegative(state.status?.limits?.upload_mb, 10) || 10;
+    files.forEach(file => {
+      const extension = file.name.split('.').pop().toLowerCase();
+      const item = { id: state.nextUploadId++, name: file.name, size: file.size, file, status: 'queued', message: '排队等待导入' };
+      if (!['md', 'txt', 'pdf'].includes(extension)) {
+        item.status = 'error';
+        item.message = '不支持此文件格式。请选择 .md、.txt 或文字型 .pdf 文件。';
+      } else if (!file.size) {
+        item.status = 'error';
+        item.message = '这是一个空文件，没有可索引的内容。';
+      } else if (file.size > maxMB * 1024 * 1024) {
+        item.status = 'error';
+        item.message = `文件超过 ${maxMB} MB 限制，请拆分或压缩文本后再试。`;
+      }
+      if (item.status === 'error') item.file = null;
+      state.uploads.push(item);
+    });
+    openDialog('upload-dialog');
+    renderUploads();
+    processUploads();
+  }
+
+  async function processUploads() {
+    if (state.uploadRunning) return;
+    state.uploadRunning = true;
+    let changed = false;
+    renderUploads();
+    try {
+      let item;
+      while ((item = state.uploads.find(upload => upload.status === 'queued'))) {
+        item.status = 'uploading';
+        item.message = '正在上传并建立文本索引，请稍候…';
+        renderUploads();
+        const form = new FormData();
+        form.append('file', item.file, item.name);
+        try {
+          const result = await api('/api/documents', { method: 'POST', body: form }, 120000);
+          if (!result?.document || typeof result.duplicate !== 'boolean') throw new Error('导入结果格式不完整，请在资料库中核对该文件。');
+          item.status = result.duplicate ? 'duplicate' : 'done';
+          item.message = result.duplicate
+            ? `内容已存在，未重复导入。已有文档：${documentTitle(result.document)}`
+            : `已导入，建立 ${pluralCount(result.document.chunks)} 个文本片段。`;
+          changed = true;
+        } catch (error) {
+          item.status = 'error';
+          item.message = errorMessage(error);
+        } finally {
+          item.file = null;
+          renderUploads();
+        }
+      }
+    } finally {
+      state.uploadRunning = false;
+      renderUploads();
+      announce('文件处理已完成。导入窗口保留了每个文件的结果。');
+      if (changed) await Promise.all([loadDocuments(), loadStatus()]);
+    }
+  }
+
+  function renderUploads() {
+    const container = byId('upload-results');
+    container.replaceChildren();
+    const names = { queued: '排队中', uploading: '导入中', done: '已导入', duplicate: '已存在', error: '未导入' };
+    state.uploads.forEach(item => {
+      const row = node('li', `upload-result is-${item.status}`);
+      row.append(icon(item.status === 'error' ? 'warning' : item.status === 'done' || item.status === 'duplicate' ? 'check' : 'file'));
+      const content = node('div', 'upload-result-main');
+      content.append(node('strong', 'upload-result-name', item.name), node('span', 'upload-result-detail', `${formatBytes(item.size)} · ${item.message}`));
+      row.append(content, node('span', 'upload-result-status', names[item.status]));
+      container.append(row);
+    });
+    byId('upload-result-heading').hidden = !state.uploads.length;
+    byId('upload-history').hidden = !state.uploads.length;
+    byId('clear-upload-results').disabled = !state.uploads.some(item => ['done', 'duplicate', 'error'].includes(item.status));
+    const done = state.uploads.filter(item => item.status === 'done').length;
+    const duplicate = state.uploads.filter(item => item.status === 'duplicate').length;
+    const failed = state.uploads.filter(item => item.status === 'error').length;
+    const pending = state.uploads.filter(item => ['queued', 'uploading'].includes(item.status)).length;
+    assign('upload-summary', state.uploads.length
+      ? `${pending ? `处理中，剩余 ${pending} 个文件。` : '处理完成。'} 已导入 ${done} 个 · 已存在 ${duplicate} 个 · 未导入 ${failed} 个。每个文件的结果会保留到手动清除或刷新页面。`
+      : '扫描件或图片型 PDF 不含可提取的文字，暂不支持。');
+    assign('header-upload-label', state.uploadRunning && pending ? `导入中 · ${pending}` : '导入文档');
+    assign('upload-footer-note', state.uploadRunning && pending ? '可以关闭窗口；导入会继续。刷新或离开页面会中断等待。' : '重复内容会自动跳过，不会重复建立索引。');
+  }
+
+  function installDropzone(zone) {
+    let depth = 0;
+    const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files');
+    zone.addEventListener('dragenter', event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth++;
+      zone.classList.add('is-dragover');
+    });
+    zone.addEventListener('dragover', event => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    });
+    zone.addEventListener('dragleave', event => {
+      if (!hasFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) zone.classList.remove('is-dragover');
+    });
+    zone.addEventListener('drop', event => {
+      event.preventDefault();
+      depth = 0;
+      zone.classList.remove('is-dragover');
+      enqueueFiles(Array.from(event.dataTransfer?.files || []));
+    });
+  }
+
+  function bindEvents() {
+    $$('[data-view]').forEach(element => element.addEventListener('click', () => showView(element.dataset.view)));
+    $('.brand').addEventListener('click', event => { event.preventDefault(); showView('workspace'); });
+    const readRoute = () => showView(window.location.hash.slice(1), { updateHash: false, focus: false });
+    window.addEventListener('popstate', readRoute);
+    window.addEventListener('hashchange', readRoute);
+    $$('[data-mode]').forEach(tab => {
+      tab.addEventListener('click', () => setMode(tab.dataset.mode));
+      tab.addEventListener('keydown', event => {
+        const tabs = $$('[data-mode]');
+        const index = tabs.indexOf(tab);
+        let next;
+        if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        else return;
+        event.preventDefault();
+        if (!state.inFlight) { setMode(tabs[next].dataset.mode); tabs[next].focus(); }
+      });
+    });
+    byId('retrieval').addEventListener('change', event => setRetrieval(event.target.value));
+    byId('top-k').addEventListener('input', event => assign('top-k-output', event.target.value));
+    $$('input[name="scope-mode"]').forEach(input => input.addEventListener('change', () => {
+      state.scope = input.value;
+      renderScope();
+      hideComposerError();
+    }));
+    byId('composer-retrieval').addEventListener('click', event => {
+      event.stopPropagation();
+      if (!state.inFlight) toggleRetrievalMenu();
+    });
+    byId('retrieval-menu').addEventListener('click', event => event.stopPropagation());
+    document.addEventListener('click', () => closeRetrievalMenu());
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !byId('retrieval-menu').hidden) {
+        closeRetrievalMenu();
+        byId('composer-retrieval').focus();
+      }
+    });
+    byId('composer-scope').addEventListener('click', () => {
+      closeRetrievalMenu();
+      byId('scope-details').open = true;
+      const summary = $('#scope-details > summary');
+      summary.focus();
+      summary.scrollIntoView({ block: 'center', behavior: reducedMotion.matches ? 'instant' : 'smooth' });
+    });
+    $$('[data-prompt]').forEach(prompt => prompt.addEventListener('click', () => fillQuestion(prompt.dataset.prompt)));
+    byId('chat-form').addEventListener('submit', event => { event.preventDefault(); submitQuestion(); });
+    byId('question').addEventListener('input', () => { hideComposerError(); resizeQuestion(); updateComposer(); });
+    byId('question').addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        submitQuestion();
+      }
+    });
+    byId('new-chat').addEventListener('click', confirmNewChat);
+    byId('library-filter').addEventListener('input', renderLibrary);
+    byId('library-type').addEventListener('change', renderLibrary);
+    byId('refresh-library').addEventListener('click', () => loadDocuments({ feedback: true }));
+    byId('refresh-status').addEventListener('click', () => loadStatus({ feedback: true }));
+    byId('status-notice-action').addEventListener('click', () => state.statusError ? loadStatus({ feedback: true }) : showView('settings'));
+    byId('try-local-search').addEventListener('click', () => {
+      if (state.inFlight) { toast('当前请求仍在进行，请完成或停止等待后切换模式。'); return; }
+      setMode('search');
+      showView('workspace');
+      byId('question').focus({ preventScroll: true });
+    });
+    $$('[data-seed]').forEach(element => element.addEventListener('click', seedDocuments));
+    $$('[data-upload-picker]').forEach(element => element.addEventListener('click', () => byId('file-input').click()));
+    byId('upload-history').addEventListener('click', () => openDialog('upload-dialog'));
+    byId('file-input').addEventListener('change', event => {
+      enqueueFiles(Array.from(event.target.files || []));
+      event.target.value = '';
+    });
+    byId('clear-upload-results').addEventListener('click', () => {
+      state.uploads = state.uploads.filter(item => ['queued', 'uploading'].includes(item.status));
+      renderUploads();
+    });
+    installDropzone(byId('library-dropzone'));
+    installDropzone(byId('upload-dropzone'));
+    $$('[data-close-dialog]').forEach(element => element.addEventListener('click', () => closeDialog(element.dataset.closeDialog)));
+    byId('confirm-action').addEventListener('click', performConfirmation);
+    $$('dialog').forEach(dialog => {
+      dialog.addEventListener('cancel', event => {
+        if (dialog.id === 'confirm-dialog' && state.confirmBusy) event.preventDefault();
+      });
+      dialog.addEventListener('click', event => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeDialog(dialog.id);
+      });
+      dialog.addEventListener('close', () => {
+        if (dialog.id === 'preview-dialog') {
+          state.previewController?.abort();
+          state.previewRequest++;
+        }
+        if (dialog.id === 'confirm-dialog') state.confirmAction = null;
+        const trigger = dialogTriggers.get(dialog);
+        if (!$$('dialog[open]').length) {
+          if (trigger?.isConnected && !trigger.disabled && trigger.getClientRects().length) trigger.focus({ preventScroll: true });
+          else {
+            const fallback = state.view === 'library' ? byId('refresh-library') : byId(`${state.view}-heading`);
+            if (fallback.tagName !== 'BUTTON') fallback.tabIndex = -1;
+            fallback.focus({ preventScroll: true });
+          }
+        }
+        dialogTriggers.delete(dialog);
+      });
+      // Native modal dialogs already trap focus; this also explicitly covers custom focusable content.
+      dialog.addEventListener('keydown', event => {
+        if (event.key !== 'Tab') return;
+        const focusable = $$('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])', dialog).filter(element => element.getClientRects().length);
+        if (!focusable.length) { event.preventDefault(); dialog.focus(); return; }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      });
+    });
+    window.addEventListener('beforeunload', event => {
+      if (state.inFlight || state.uploadRunning) { event.preventDefault(); event.returnValue = ''; }
+    });
+  }
+
+  bindEvents();
+  showView(window.location.hash.slice(1), { updateHash: false, focus: false });
+  renderMode();
+  renderTools();
+  renderScope();
+  updateComposer();
+  Promise.all([loadStatus(), loadDocuments()]);
+})();

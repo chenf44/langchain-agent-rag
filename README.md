@@ -1,0 +1,209 @@
+# 知屿 · 用 LangChain 实现灵活的 Agents + RAG
+
+> **2026-12-03 交接提示：**当前源码为 v0.3.0，部分早期安装、验证和能力描述尚未同步。请先读 [交接说明](<docs/HANDOFF.md>)，尤其是锁文件根版本、可选依赖测试、重建索引保真和数据外发边界；不要仅凭本页的“通过”记录判断企业就绪。
+
+一个本地单用户知识库：导入资料，比较固定 RAG 与 Agent 自主检索，查看实际工具调用和原文依据。支持 **OpenAI 官方 API / DeepSeek** 切换；新配置模板选择 OpenAI，未配置密钥时可直接体验离线 BM25 检索。
+
+> **边界先说清：**本地检索不是语言模型回答，也不是离线 Agent。Agent/RAG 已实现真实 LangChain 调用，但需要你所选提供方的有效 API Key。项目不附带密钥，不借用运行宿主的凭据，也不保证账户余额、端点可用或回答正确。
+
+## 1. 启动
+
+需要 Python 3.11–3.14（本次验证为 3.12），推荐 [uv](https://docs.astral.sh/uv/getting-started/installation/)。在项目目录执行：
+
+```bash
+uv sync --frozen
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+打开 **[http://127.0.0.1:8000](http://127.0.0.1:8000)**。首启自动导入六篇演示资料，无需 API Key、无需 Node 或前端构建。六篇资料保留首版编写内容，其中 DeepSeek 接入章节是该提供方的示例；OpenAI 的当前配置以本说明第 2 节和设置页为准。首次安装依赖需要网络，之后使用 BM25 不需要网络。
+
+不用 uv 也可以：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+运行时数据存于项目的本地 SQLite 数据库，不保存上传文件的原始路径，也不执行文档中的代码。停止服务使用 `Ctrl+C`。8000 已占用时，指定其他端口并打开对应地址。不要用 `--host 0.0.0.0` 直接向公网暴露。
+
+![知屿本地知识工作台](<docs/images/workspace-desktop.png>)
+
+## 2. 接入 OpenAI 官方 API
+
+在 [OpenAI API 平台](https://platform.openai.com/api-keys) 创建你自己的 API Key，并在平台检查 API 计费与模型访问权限；不要把 ChatGPT 网页登录当作此项目的 API 凭据。
+
+本次本机项目已创建不含密钥的 `.env`。下载源码的新环境若没有配置文件，可用下列命令从 [配置模板](<.env.example>) 安全创建（已有文件不会覆盖）：
+
+```bash
+python3 -c 'from pathlib import Path; p=Path(".env"); p.touch(mode=0o600, exist_ok=False); p.write_text(Path(".env.example").read_text())'
+```
+
+用本地编辑器设置：
+
+```dotenv
+CHAT_PROVIDER=openai
+OPENAI_API_KEY=填写你自己的OpenAI密钥
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-6.1-terra
+OPENAI_REASONING_EFFORT=low
+OPENAI_MAX_OUTPUT_TOKENS=8192
+EMBEDDING_PROVIDER=none
+DEFAULT_RETRIEVAL=bm25
+```
+
+停止旧服务后按第 1 节命令重启，再选择 **普通 RAG** 或 **Agent**。只填 OpenAI Key 就能配合 BM25 使用生成问答，**不必先配置 Embedding**。
+
+- 使用 LangChain `ChatOpenAI` + **Responses API**；不把 DeepSeek 的 `thinking` 参数发送给 OpenAI。
+- 默认模型依据 [OpenAI GPT-6.1 Terra 文档](https://developers.openai.com/api/docs/models/gpt-6.1-terra)，可改为账户有权使用、支持 Responses 和工具调用的型号。不同型号的推理参数可能不同；`OPENAI_REASONING_EFFORT=auto` 表示不发送显式推理强度。
+- 单次模型输出预算默认 8192，包含模型推理开销；预算不是保证的回答长度。模型调用可能产生费用，Agent 一轮可能多次调用。
+- 此提供方仅允许官方 `https://api.openai.com/v1`，不自动使用其他 SDK 的 `OPENAI_API_BASE`，也不会把 OpenAI Key 转发给第三方。
+- 设置 `store=false`、不依赖服务端 `previous_response_id`；工具循环所需的不透明加密状态仅在本轮回传给 OpenAI，不展示给浏览器。**这不等于服务商完全不留日志**，仍应核对平台数据保留政策。
+- Key 只在服务端环境变量或本地 `.env` 中配置，不在网页或聊天消息中输入。环境变量优先于配置文件，修改后须重启；浏览器“刷新配置”不会重载进程环境。
+- “已配置”只表示所选提供方 Key 非空，不等于连接、模型权限或余额已验证。缺少 Key 不会自动切换到另一家服务。
+- 问题、必要的对话历史和选中的片段会发送到所选模型服务；本应用显式关闭 LangSmith 外部追踪。
+
+### 切回 DeepSeek（兼容原版）
+
+```dotenv
+CHAT_PROVIDER=deepseek
+DEEPSEEK_API_KEY=填写你自己的DeepSeek密钥
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_THINKING=disabled
+```
+
+旧配置未设置 `CHAT_PROVIDER` 时仍默认 DeepSeek；新模板明确选择 OpenAI。两家使用各自的 Key，不互相回退。修改后重启服务即可，不影响现有文档索引。
+
+## 3. 三种工作方式
+
+| 模式 | 实际流程 | 需要什么 |
+|---|---|---|
+| 本地检索 | 问题 → 检索 → 展示原文摘录 | 默认 BM25 无 Key、无网络 |
+| 普通 RAG | 可选历史问题改写 → 检索 → 所选模型回答 | OpenAI 或 DeepSeek Key |
+| Agent | 所选模型选择工具 → 执行 → 返回证据 → 继续或回答 | 所选提供方 Key，支持 tool calling 的模型 |
+
+Agent 的工具允许列表：
+
+- `search_knowledge`：必选，检索用户选择范围内的资料。
+- `read_chunk`：可关闭，补读本轮已检索片段的相邻上下文。
+- `list_documents`：可关闭，只列出允许范围内的资料目录。
+
+用户可以调整 top_k（1–8）、检索策略、资料范围和可选工具。模型不能任意注册工具、执行 Shell、读取文件路径或自行扩大资料范围。默认最多执行 8 次工具调用、16 个图步骤，总请求超时 120 秒。
+
+`[S1]` 等编号只指向**本轮**取得的片段。后端标记不存在的引用，界面提供完整原文；但它不会自动证明“某句话由这段原文严格支持”。检索得分也不是答案置信度。
+
+## 4. 可选向量 / 混合检索
+
+对话模型与 Embedding 分开配置。默认 `none` 是刻意的可运行基线，**不是伪向量或随机 Embedding**。
+
+### A. 本地 Ollama 嵌入
+
+自行安装并启动 [Ollama](https://ollama.com/)，然后：
+
+```bash
+ollama pull bge-m3
+```
+
+本地配置：
+
+```dotenv
+EMBEDDING_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_EMBEDDING_MODEL=bge-m3
+DEFAULT_RETRIEVAL=hybrid
+```
+
+重启后可选择向量或混合检索。聊天仍使用所选 OpenAI / DeepSeek 服务，**并非整个系统离线**。
+
+### B. OpenAI / 兼容 Embedding 服务
+
+```dotenv
+EMBEDDING_PROVIDER=openai
+EMBEDDING_API_KEY=该嵌入服务的独立密钥
+EMBEDDING_BASE_URL=https://api.openai.com/v1
+EMBEDDING_MODEL=text-embedding-3-small
+DEFAULT_RETRIEVAL=hybrid
+```
+
+只填写你信任且已获授权的端点。官方 OpenAI 嵌入可在 `EMBEDDING_API_KEY` 中手工填写同一 OpenAI Key；应用不自动复用任何对话密钥。第三方 Embedding 使用该服务专用密钥，不要将 OpenAI / DeepSeek Key 发往另一家服务。非本地 HTTP 地址会被配置校验拒绝。
+
+**实现与代价：**首次向量检索按选定范围生成文段向量并缓存到 SQLite，可能较慢且产生费用；之后只嵌入查询和未缓存的新文段。精确余弦计算由 NumPy 完成，混合模式用 RRF 加权融合（语义权重更高、c=20）BM25 与向量排名。中文用 **jieba** 分词（保留整词，优于双字切分）。检索后可**重排（reranker）**精修 top-k：
+
+- `RERANK_PROVIDER=coverage`（默认，零依赖）：按查询词覆盖度加权，提升同语言精度，对跨语言不降序。
+- `RERANK_PROVIDER=cross_encoder`：用 `bge-reranker-v2-m3` 跨语言重排，**中文提问查英文文档时把最相关的排到前面**。需 `pip install sentence-transformers`（含 torch），首次自动下载约 1GB 模型。
+
+服务出错会明确报错，不偷偷退回 BM25。端点、模型变化会使用不同缓存；维度不一致会重新嵌入。模型同名但服务端权重变化无法自动检测，需自行清理/重建文档索引。
+
+这是面向小型知识库的实现，不含 Chroma、FAISS 或近似最近邻索引。默认容量上限只是资源护栏，不是性能承诺。
+
+## 5. 导入自己的资料
+
+网页点击 **导入资料**，支持多文件逐个处理：
+
+- `.md` / `.txt`：UTF-8 文本。
+- `.pdf`：有文字层的 PDF，保留可用页码；不支持加密 PDF、OCR 或扫描件识别。
+- 单文件默认 10 MB；另有限制页数、提取字符数、片段总量和文档数量。
+- 以原始文件内容 SHA-256 去重；同内容改名不会重复导入。
+- 同名但内容不同会作为不同文档保存，不会默默覆盖旧资料。请在资料库确认版本并删除不再使用的文档。
+- 默认按字符分块 850、重叠 120，可配置；更改分块设置不会自动重切已有文档，需删除并重新导入。
+- 默认按 **Markdown 标题结构**分块，小节整体保留、超大节拆分并带上标题上下文；纯文本/PDF 仍按段落递归分块。分块尺寸可配置。
+- Markdown 的 **YAML front matter**（如 `subtopic`、`domain`、`exam_weight`、`objective`）会解析为结构化元数据，**不混入正文片段**，可用于筛选和展示。
+- 若不想每次启动补齐演示资料，将 `SEED_SAMPLES=false`；网页“导入示例资料”可手动恢复。
+- 旧版本导入的文档可用 `uv run python -m scripts.reindex` 重建索引，补上元数据和结构化分块（`--force` 重建全部）。
+
+文本或图像 PDF 的复杂表格、多栏、页眉可能影响提取顺序，应通过“预览”检查。当前不支持自动网页抓取、Office 文档、多人协作、登录和租户隔离。
+
+## 6. 可先尝试的问题
+
+- Agentic RAG 与普通 RAG 有何区别？工具循环何时停止？
+- BM25 与向量如何用 RRF 融合？
+- create_agent、@tool 和工具允许列表如何配合？
+- DeepSeek 聊天模型与嵌入模型有什么区别？
+- 引用 [S1] 能证明回答正确吗？如何防范提示注入？
+
+在本地检索模式下，请使用完整独立问题；它不会用历史对话理解“它”“为什么”。RAG/Agent 请求会携带受限历史。对话只保留在当前页面内存，刷新会清除；文档索引保存在本地，不会随页面刷新丢失。
+
+## 7. 测试与结构
+
+```bash
+uv run pytest -q
+uv run ruff check app tests scripts
+uv run ruff format --check app tests scripts
+uv run python -m scripts.evaluate_retrieval
+# 另一个终端先启动服务，再执行浏览器验收；需要本机 Google Chrome。
+uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
+```
+
+测试不使用真实密钥，不发外部模型请求。除了文档/API/检索测试，还用受控 `BaseChatModel` 验证真实 `create_agent` 图循环，并通过 HTTP MockTransport 验证 `ChatOpenAI` Responses 与 `ChatDeepSeek` 的工具序列化、用量及错误响应处理。这不是两家服务的真实账户验收。
+
+本次交付：**95 项后端测试通过**。浏览器验证和未覆盖事项详见 [验证记录](<docs/verification.md>)。
+
+| 模块 | 入口 |
+|---|---|
+| FastAPI、同源防护、请求预算 | [app/main.py](<app/main.py>) |
+| 固定 RAG、真实 Agent、引用 | [app/engine.py](<app/engine.py>) |
+| BM25、Embeddings、余弦、RRF | [app/retrieval.py](<app/retrieval.py>) |
+| 中文 jieba 分词 | [app/tokenize.py](<app/tokenize.py>) |
+| 重排 coverage / cross-encoder | [app/rerank.py](<app/rerank.py>) |
+| SQLite、去重、元数据、向量缓存 | [app/store.py](<app/store.py>) |
+| 解析、元数据、结构化分块 | [app/ingest.py](<app/ingest.py>) |
+| 旧文档重建索引 | [app/reindex.py](<app/reindex.py>) |
+| 服务端配置 | [app/config.py](<app/config.py>) |
+| 前后端接口约定 | [API 契约](<docs/api-contract.md>) |
+| 演示资料示例 | [Agentic RAG](<sample_docs/02-agentic-rag.md>) |
+
+前端是本地静态 HTML/CSS/JavaScript，无第三方 CDN。技术依赖由 [pyproject.toml](<pyproject.toml>) 声明，由 [uv.lock](<uv.lock>) 锁定，并提供 [pip 依赖清单](<requirements.txt>)。进一步扩展请看 [架构说明](<docs/architecture.md>)。
+
+## 8. 安全与生产化边界
+
+- 默认仅监听回环地址；Host 校验与跨站写请求阻断不能替代登录鉴权。
+- Agent 工具只读且只面向知识库；文档和模型输出按文本安全渲染，不执行其中脚本。
+- 提示注入不能靠一条提示词彻底消除；此处依赖窄工具权限、来源范围和密钥隔离共同降低影响。
+- 文档正文、向量以及 SQLite 文件未加密。请使用系统磁盘保护，限制项目目录访问，备份前确认内容与授权。
+- 删除文档会清理逻辑记录及向量，但不等于安全擦除磁盘历史/WAL/备份。
+- 当前没有持久会话、多租户权限、分布式作业、企业审计、OCR、自动同步或高可用承诺。
+- 生产化需补充身份认证与 ACL、资源隔离、持久会话、后台索引任务、监控、备份恢复及真实评测集。尤其恶意 PDF 应放入隔离工作进程处理，而非把本地演示直接公开提供上传。
+
+架构设计参考 [LangChain Agents](https://docs.langchain.com/oss/python/langchain/agents)、[LangChain ChatOpenAI](https://docs.langchain.com/oss/python/integrations/chat/openai)、[OpenAI GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) 和 [DeepSeek API](https://api-docs.deepseek.com/)。示例资料由本项目编写，不会随官方文档自动更新。

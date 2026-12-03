@@ -1,0 +1,328 @@
+"""Local-only FastAPI app. Run: uv run uvicorn app.main:app --host 127.0.0.1."""
+
+import asyncio
+import logging
+import re
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from ollama import ResponseError as OllamaResponseError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    RateLimitError,
+)
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app.config import Settings
+from app.engine import ChatEngine, ModelNotConfigured, ModelServiceError
+from app.ingest import DocumentError, parse_document
+from app.retrieval import RetrievalError, Retriever
+from app.schemas import TOOL_INFO, ChatRequest, ChatResponse
+from app.store import KnowledgeStore
+
+logger = logging.getLogger("zhiyu")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def seed_samples(store: KnowledgeStore, settings: Settings) -> dict[str, int]:
+    result = {"added": 0, "skipped": 0}
+    for path in sorted(settings.sample_dir.glob("*.md")):
+        document = parse_document(path.name, path.read_bytes(), settings)
+        _, duplicate = store.add_document(document, is_sample=True)
+        result["skipped" if duplicate else "added"] += 1
+    return result
+
+
+def valid_document_id(document_id: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{32}", document_id):
+        raise HTTPException(status_code=404, detail="文档不存在")
+
+
+class BodyTooLarge(HTTPException):
+    def __init__(self):
+        super().__init__(status_code=413, detail="请求内容过大，请拆分文件或缩短对话")
+
+
+class BodyLimitMiddleware:
+    """Limit raw multipart input before Starlette can spool arbitrarily large files."""
+
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        limit = self.max_bytes if scope["path"] == "/api/documents" else 256_000
+        too_large = JSONResponse(
+            status_code=413, content={"detail": "请求内容过大，请拆分文件或缩短对话"}
+        )
+        try:
+            if int(headers.get(b"content-length", b"0")) > limit:
+                return await too_large(scope, receive, send)
+        except ValueError:
+            return await JSONResponse(status_code=400, content={"detail": "无效请求长度"})(
+                scope, receive, send
+            )
+        consumed = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal consumed
+            message = await receive()
+            if message["type"] == "http.request":
+                consumed += len(message.get("body", b""))
+                if consumed > limit:
+                    raise BodyTooLarge
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except BodyTooLarge:
+            if not response_started:
+                await too_large(scope, receive, send)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    store = KnowledgeStore(settings.data_dir, settings.max_documents, settings.max_total_chunks)
+    retriever = Retriever(store, settings)
+    engine = ChatEngine(store, retriever, settings)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if settings.seed_samples:
+            try:
+                await asyncio.to_thread(seed_samples, store, settings)
+            except (DocumentError, OSError) as exc:
+                # Existing user data must remain accessible even if optional demo seeding fails.
+                application.state.startup_notice = (
+                    "示例资料未能全部载入；已有资料可继续使用，请检查知识库容量或手动导入。"
+                )
+                logger.warning("sample seeding skipped: %s", type(exc).__name__)
+        yield
+
+    app = FastAPI(
+        title="知屿 · Agent + RAG",
+        version="0.3.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
+    app.state.store = store
+    app.state.engine = engine
+    app.state.settings = settings
+    app.state.startup_notice = ""
+    app.state.chat_semaphore = asyncio.Semaphore(settings.max_concurrent_chats)
+    app.state.import_semaphore = asyncio.Semaphore(1)
+    app.add_middleware(BodyLimitMiddleware, max_bytes=(settings.max_upload_mb + 1) * 1024 * 1024)
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=[host.strip() for host in settings.allowed_hosts.split(",")],
+    )
+
+    @app.middleware("http")
+    async def local_security(request: Request, call_next):
+        # Stop hostile websites from posting files or triggering paid requests to localhost.
+        origin = request.headers.get("origin")
+        if request.url.path.startswith("/api/") and request.method not in {
+            "GET",
+            "HEAD",
+            "OPTIONS",
+        }:
+            if request.headers.get("sec-fetch-site") == "cross-site":
+                return JSONResponse(
+                    status_code=403, content={"detail": "拒绝跨站请求；请使用本地知识库页面"}
+                )
+            if origin:
+                parsed = urlparse(origin)
+                if (
+                    parsed.netloc != request.headers.get("host")
+                    or parsed.scheme != request.url.scheme
+                ):
+                    return JSONResponse(status_code=403, content={"detail": "仅允许同源操作"})
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, exc: RequestValidationError):
+        # Do not echo user text or file contents in validation responses.
+        locations = [".".join(str(item) for item in error["loc"][1:]) for error in exc.errors()]
+        return JSONResponse(
+            status_code=422, content={"detail": "参数格式或范围不正确：" + "、".join(locations)}
+        )
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/status")
+    def status():
+        return {
+            "name": "知屿",
+            "version": "0.3.0",
+            "model": settings.chat_model,
+            "chat_provider": settings.chat_provider,
+            "provider_label": settings.provider_label,
+            "api_key_env": settings.api_key_env,
+            "model_configured": settings.model_configured,
+            "embedding_provider": settings.embedding_provider,
+            "retrieval_modes": settings.retrieval_modes,
+            "default_retrieval": settings.default_retrieval,
+            **store.stats(),
+            "tools": TOOL_INFO,
+            "limits": {"upload_mb": settings.max_upload_mb, "top_k": 8},
+            "notice": (
+                f"{settings.provider_label} 密钥已在服务端配置；尚未验证连接或余额。模型调用会发送问题、对话和选中的资料片段。"
+                if settings.model_configured
+                else f"未配置 {settings.api_key_env}（{settings.provider_label}）；可先使用本地检索体验。"
+            )
+            + app.state.startup_notice,
+        }
+
+    @app.get("/api/documents")
+    def documents():
+        return {"documents": store.list_documents()}
+
+    @app.post("/api/documents")
+    async def upload_document(file: UploadFile = File(...)):
+        try:
+            content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
+            if len(content) > settings.max_upload_mb * 1024 * 1024:
+                raise HTTPException(
+                    status_code=413, detail=f"文件超过 {settings.max_upload_mb} MB 限制"
+                )
+            async with app.state.import_semaphore:
+                parsed = await asyncio.to_thread(
+                    parse_document, file.filename or "", content, settings
+                )
+                document, duplicate = await asyncio.to_thread(store.add_document, parsed)
+            return {"document": document, "duplicate": duplicate}
+        except DocumentError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await file.close()
+
+    @app.post("/api/documents/seed")
+    async def seed():
+        async with app.state.import_semaphore:
+            try:
+                return await asyncio.to_thread(seed_samples, store, settings)
+            except DocumentError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/documents/{document_id}")
+    def document_detail(document_id: str):
+        valid_document_id(document_id)
+        doc = store.get_document(document_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="文档不存在或已被删除")
+        return {"document": doc, "chunks": store.chunks([document_id])}
+
+    @app.delete("/api/documents/{document_id}")
+    def delete_document(document_id: str):
+        valid_document_id(document_id)
+        if not store.delete_document(document_id):
+            raise HTTPException(status_code=404, detail="文档不存在或已被删除")
+        return {"deleted": True}
+
+    @app.post("/api/chat", response_model=ChatResponse)
+    async def chat(body: ChatRequest):
+        if body.retrieval not in settings.retrieval_modes:
+            raise HTTPException(
+                status_code=400, detail="当前未配置该检索方式，请选择 BM25 或配置 Embedding"
+            )
+        if app.state.chat_semaphore.locked():
+            raise HTTPException(status_code=429, detail="并发问答已达上限，请等待当前请求完成")
+        started = time.perf_counter()
+        try:
+            async with app.state.chat_semaphore, asyncio.timeout(settings.request_timeout):
+                return await engine.answer(body)
+        except ModelNotConfigured as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ModelServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="请求无法完成，请检查文档选择和模型配置"
+            ) from exc
+        except RetrievalError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except AuthenticationError as exc:
+            raise HTTPException(
+                status_code=502, detail="模型或 Embedding 服务认证失败，请检查本地 API Key 后重启"
+            ) from exc
+        except RateLimitError as exc:
+            raise HTTPException(
+                status_code=429, detail="模型或 Embedding 服务限流，请稍后重试并检查额度"
+            ) from exc
+        except (TimeoutError, APITimeoutError, httpx.TimeoutException) as exc:
+            raise HTTPException(
+                status_code=504, detail="请求超时；请缩小问题或文档范围后重试"
+            ) from exc
+        except (APIConnectionError, httpx.ConnectError, ConnectionError) as exc:
+            raise HTTPException(
+                status_code=502, detail="无法连接模型或 Embedding 服务，请检查本地端点和网络"
+            ) from exc
+        except OllamaResponseError as exc:
+            if exc.status_code == 404:
+                detail = "Ollama 未找到嵌入模型；请先使用 ollama pull 安装 OLLAMA_EMBEDDING_MODEL 配置的模型"
+            elif exc.status_code == 429:
+                detail = "Ollama 嵌入服务限流，请稍后重试"
+            else:
+                detail = "Ollama 嵌入请求失败，请检查服务状态和嵌入模型配置"
+            raise HTTPException(
+                status_code=429 if exc.status_code == 429 else 502, detail=detail
+            ) from exc
+        except APIStatusError as exc:
+            detail = (
+                "服务账户余额不足，请在相应模型平台充值后重试"
+                if exc.status_code == 402
+                else "模型或 Embedding 服务拒绝请求，请检查模型名、权限和配置"
+            )
+            raise HTTPException(status_code=502, detail=detail) from exc
+        except Exception as exc:
+            # Provider exception messages can contain keys, URLs, and private text. Do not echo/log them.
+            logger.error(
+                "chat failed: %s after %dms",
+                type(exc).__name__,
+                (time.perf_counter() - started) * 1000,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="问答暂时失败，请检查服务端配置或稍后重试；敏感错误详情不会发送到浏览器",
+            ) from exc
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    return app
+
+
+app = create_app()

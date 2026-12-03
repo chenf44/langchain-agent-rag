@@ -1,0 +1,105 @@
+"""Typed, bounded API inputs and source-grounded outputs."""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+TOOL_INFO = [
+    {
+        "name": "search_knowledge",
+        "label": "检索知识库",
+        "description": "按问题检索相关片段",
+        "required": True,
+    },
+    {
+        "name": "read_chunk",
+        "label": "阅读上下文",
+        "description": "读取相邻片段以补足上下文",
+        "required": False,
+    },
+    {
+        "name": "list_documents",
+        "label": "浏览资料目录",
+        "description": "查看已导入的文档清单",
+        "required": False,
+    },
+]
+TOOL_NAMES = {item["name"] for item in TOOL_INFO}
+
+
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=16_000)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    mode: Literal["agent", "rag", "search"] = "search"
+    retrieval: Literal["bm25", "vector", "hybrid"] = "bm25"
+    top_k: int = Field(default=4, ge=1, le=8)
+    document_ids: list[str] = Field(default_factory=list, max_length=500)
+    tools: list[str] = Field(default_factory=lambda: sorted(TOOL_NAMES), max_length=3)
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=12)
+
+    @field_validator("message")
+    @classmethod
+    def trim_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("问题不能为空")
+        return value.strip()
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tools(cls, values: list[str]) -> list[str]:
+        if any(item not in TOOL_NAMES for item in values):
+            raise ValueError("未知工具；仅允许知识库只读工具")
+        return list(dict.fromkeys(values))
+
+    @field_validator("document_ids")
+    @classmethod
+    def validate_ids(cls, values: list[str]) -> list[str]:
+        if any(
+            len(item) != 32 or any(c not in "0123456789abcdef" for c in item) for item in values
+        ):
+            raise ValueError("文档 ID 格式不正确")
+        return list(dict.fromkeys(values))
+
+    @model_validator(mode="after")
+    def validate_budget(self) -> "ChatRequest":
+        if self.mode == "agent" and "search_knowledge" not in self.tools:
+            raise ValueError("Agent 模式必须启用 search_knowledge")
+        if sum(len(message.content) for message in self.history) > 32_000:
+            raise ValueError("对话历史过长，请新建对话")
+        return self
+
+
+class Source(BaseModel):
+    id: str
+    chunk_id: str
+    document_id: str
+    name: str
+    title: str
+    chunk_index: int
+    page: int | None = None
+    text: str
+    score: float | None = None
+    cited: bool = False
+
+
+class Step(BaseModel):
+    name: str
+    label: str
+    detail: str
+    duration_ms: int
+    count: int = 0
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    mode: str
+    model: str | None = None
+    sources: list[Source] = Field(default_factory=list)
+    steps: list[Step] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    duration_ms: int = 0
+    usage: dict[str, int] = Field(default_factory=dict)

@@ -1,0 +1,136 @@
+"""Server-only configuration. Secrets are never serialized for the browser."""
+
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    # Preserve v0.1 configurations; new OpenAI setups explicitly select the provider.
+    chat_provider: Literal["deepseek", "openai"] = "deepseek"
+    openai_api_key: SecretStr = SecretStr("")
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-6.1-terra"
+    openai_reasoning_effort: Literal[
+        "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ] = "low"
+    openai_max_output_tokens: int = Field(default=8192, ge=256, le=32_768)
+
+    deepseek_api_key: SecretStr = SecretStr("")
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-flash"
+    # Use non-thinking mode for a simpler, bounded tool-calling baseline.
+    deepseek_thinking: Literal["disabled", "enabled"] = "disabled"
+    model_timeout: float = Field(default=45, ge=1, le=180)
+    request_timeout: float = Field(default=120, ge=10, le=300)
+    max_agent_steps: int = Field(default=16, ge=4, le=40)
+    max_tool_calls: int = Field(default=8, ge=1, le=20)
+
+    embedding_provider: Literal["none", "openai", "ollama"] = "none"
+    embedding_api_key: SecretStr = SecretStr("")
+    embedding_base_url: str = "https://api.openai.com/v1"
+    embedding_model: str = "text-embedding-3-small"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_embedding_model: str = "bge-m3"
+    default_retrieval: Literal["bm25", "vector", "hybrid"] = "bm25"
+    vector_min_score: float = Field(default=0.25, ge=-1, le=1)
+
+    rerank_provider: Literal["none", "coverage", "cross_encoder"] = "coverage"
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    rerank_top_n: int = Field(default=20, ge=1, le=200)
+
+    data_dir: Path = PROJECT_ROOT / "data"
+    sample_dir: Path = PROJECT_ROOT / "sample_docs"
+    seed_samples: bool = True
+    chunk_size: int = Field(default=850, ge=200, le=2000)
+    chunk_overlap: int = Field(default=120, ge=0, le=500)
+    max_upload_mb: int = Field(default=10, ge=1, le=50)
+    max_document_chars: int = Field(default=500_000, ge=1000, le=2_000_000)
+    max_total_chunks: int = Field(default=10_000, ge=10, le=100_000)
+    max_documents: int = Field(default=500, ge=1, le=5000)
+    max_pdf_pages: int = Field(default=300, ge=1, le=1000)
+    max_concurrent_chats: int = Field(default=4, ge=1, le=16)
+    allowed_hosts: str = "127.0.0.1,localhost,[::1],testserver"
+
+    @field_validator("data_dir", "sample_dir")
+    @classmethod
+    def resolve_paths(cls, value: Path) -> Path:
+        return (value if value.is_absolute() else PROJECT_ROOT / value).resolve()
+
+    @field_validator(
+        "deepseek_base_url", "openai_base_url", "embedding_base_url", "ollama_base_url"
+    )
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("API 地址必须是 http(s) URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("API 地址不能包含认证信息、查询参数或片段")
+        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("非本地 API 必须使用 HTTPS，以免明文传输密钥和文档")
+        return value.rstrip("/")
+
+    @field_validator("openai_model", "deepseek_model")
+    @classmethod
+    def validate_model_name(cls, value: str) -> str:
+        if not value.strip() or len(value) > 160 or any(character.isspace() for character in value):
+            raise ValueError("模型名称不能为空，且不能包含空白字符")
+        return value
+
+    @model_validator(mode="after")
+    def validate_configuration(self) -> "Settings":
+        if self.chat_provider == "openai" and self.openai_base_url != "https://api.openai.com/v1":
+            raise ValueError(
+                "OpenAI 官方模式仅允许 https://api.openai.com/v1；不会把密钥发送到第三方端点"
+            )
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("CHUNK_OVERLAP 必须小于 CHUNK_SIZE")
+        if self.embedding_provider == "none" and self.default_retrieval != "bm25":
+            raise ValueError("向量或混合检索需要先配置 EMBEDDING_PROVIDER")
+        if (
+            self.embedding_provider == "openai"
+            and not self.embedding_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("OpenAI 兼容 Embedding 需要单独配置 EMBEDDING_API_KEY")
+        return self
+
+    @property
+    def chat_model(self) -> str:
+        return self.openai_model if self.chat_provider == "openai" else self.deepseek_model
+
+    @property
+    def chat_api_key(self) -> SecretStr:
+        return self.openai_api_key if self.chat_provider == "openai" else self.deepseek_api_key
+
+    @property
+    def provider_label(self) -> str:
+        return "OpenAI" if self.chat_provider == "openai" else "DeepSeek"
+
+    @property
+    def api_key_env(self) -> str:
+        return "OPENAI_API_KEY" if self.chat_provider == "openai" else "DEEPSEEK_API_KEY"
+
+    @property
+    def model_configured(self) -> bool:
+        return bool(self.chat_api_key.get_secret_value().strip())
+
+    @property
+    def retrieval_modes(self) -> list[str]:
+        return ["bm25"] if self.embedding_provider == "none" else ["bm25", "vector", "hybrid"]
+
+    @property
+    def embedding_fingerprint(self) -> str:
+        """Cache identity excludes secrets; changing model or endpoint invalidates vectors."""
+        if self.embedding_provider == "ollama":
+            return f"ollama:{self.ollama_base_url}:{self.ollama_embedding_model}"
+        return f"{self.embedding_provider}:{self.embedding_base_url}:{self.embedding_model}"

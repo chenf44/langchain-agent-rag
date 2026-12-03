@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#163e3a">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="知屿，一个让资料、问题与答案相遇的本地知识工作台。">
+  <title>知屿 · KNOWLEDGE STUDIO</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23163e3a'/%3E%3Cpath d='M14 41 29 15l7 13 8-5 8 18H14Z' fill='%23bde7cd'/%3E%3Cpath d='M15 48h36' stroke='%23bde7cd' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <svg class="icon-definitions" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-island" viewBox="0 0 32 32"><path d="m4 22 10-17 5 9 4-3 6 11H4Z" fill="currentColor" stroke="none"/><path d="M5 27h23"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H5l-3 2v-9.5a8.5 8.5 0 0 1 8.5-8.5h2a8.5 8.5 0 0 1 8.5 7.5Z"/><path d="M7 10h9M7 14h6"/></symbol>
+    <symbol id="i-library" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1.5"/><path d="M11 4h3v16h-3zM17 5l3-1 3 15-3 1zM3 15h5M11 15h3"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="m10 3-.6 2.1-2 .9-2-.5-2 3.5 1.5 1.5-.2 2.3L3 14.4l2 3.5 2.2-.5 1.8 1 .6 2.1h4.1l.6-2.1 1.9-1 2.2.5 2-3.5-1.5-1.6.1-2.3 1.4-1.5-2-3.5-2.1.5-1.9-.9L14 3z"/><circle cx="12" cy="11.8" r="3"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m10 3 2.5 6.5L19 12l-6.5 2.5L10 21l-2.5-6.5L1 12l6.5-2.5L10 3ZM20 2v5m-2.5-2.5h5M20 17v5m-2.5-2.5h5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8l10-5ZM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Z"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.1 7a8 8 0 0 1 13.6-1.3L20 8M4 16l1.3 2.3A8 8 0 0 0 18.9 17"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.1"/></symbol>
+    <symbol id="i-warning" viewBox="0 0 24 24"><path d="m10.3 3.9-8.1 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.8-3.1l-8.1-14a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17v.1"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 5C9 3 5 3 2 4v15c3-1 7-1 10 1 3-2 7-2 10-1V4c-3-1-7-1-10 1ZM12 5v15"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m10 14 4-4M8 16l-1 1a4.2 4.2 0 0 1-6-6l4-4a4.2 4.2 0 0 1 6 0M16 8l1-1a4.2 4.2 0 0 1 6 6l-4 4a4.2 4.2 0 0 1-6 0" transform="translate(-1 0)"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 3v7c0 5-8 10-8 10S4 17 4 12V5l8-3Z"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3M12 15h5"/></symbol>
+    <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6M9 21h6M8.5 15a6 6 0 1 1 7 0L15 18H9l-.5-3Z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <a class="brand" href="#workspace" aria-label="知屿，返回问答工作台">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-island"/></svg></span>
+        <span class="brand-wordmark"><strong>知屿<span class="brand-period">.</span></strong><span>KNOWLEDGE STUDIO</span></span>
+      </a>
+      <div class="sidebar-section-label">你的知识空间 <span>01</span></div>
+      <nav class="primary-nav" aria-label="工作空间视图">
+        <button type="button" class="nav-item is-active" data-view="workspace" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span>问答工作台</span><span class="nav-active-dot" aria-hidden="true"></span></button>
+        <button type="button" class="nav-item" data-view="library"><svg class="icon" aria-hidden="true"><use href="#i-library"/></svg><span>文档资料库</span><span class="nav-count" data-document-count>—</span></button>
+        <button type="button" class="nav-item" data-view="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>连接与设置</span></button>
+      </nav>
+      <div class="sidebar-space" aria-hidden="true">
+        <svg viewBox="0 0 170 130" fill="none"><ellipse cx="85" cy="102" rx="60" ry="18"/><path d="M26 94c21-18 99-18 121 0M19 105c33-14 106-14 134 0" stroke="currentColor" stroke-opacity=".16"/><path d="m43 91 26-47 22 30 19-19 23 36H43Z" fill="currentColor" fill-opacity=".06" stroke="currentColor" stroke-opacity=".22"/><circle cx="121" cy="29" r="7" fill="currentColor" fill-opacity=".25"/><path d="M34 39v8m-4-4h8M142 63v6m-3-3h6" stroke="currentColor" stroke-opacity=".35"/></svg>
+        <p>让散落的知识，<br>在这里连成一座岛。</p>
+      </div>
+      <div class="sample-card">
+        <div class="sample-card-title"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>从一点好奇开始</span></div>
+        <p>还没有准备好资料？<br>用示例文档，探索知识的连接。</p>
+        <button type="button" class="sample-button" data-seed><span>载入示例资料</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+        <small>可重复载入，不会重复导入</small>
+      </div>
+      <div class="sidebar-footer"><span class="local-mark" aria-hidden="true"></span><span>本地工作空间</span><span class="sidebar-version" id="sidebar-version">知屿</span></div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="breadcrumbs"><span>个人空间</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg><span id="breadcrumb-current">问答工作台</span></div>
+        <div class="topbar-actions">
+          <span class="workspace-badge"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>资料在本地管理</span>
+          <button type="button" class="button button-primary button-small" data-upload-picker><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span id="header-upload-label">导入文档</span></button>
+          <span class="user-avatar" aria-label="个人工作空间">知</span>
+        </div>
+      </header>
+
+      <main id="main-content" tabindex="-1">
+        <section id="view-workspace" class="view" aria-labelledby="workspace-heading">
+          <div class="page-heading workspace-heading">
+            <div><div class="eyebrow">A LITTLE KNOWLEDGE. A WORLD OF POSSIBILITIES.</div><h1 id="workspace-heading">让知识，有所回响<span class="heading-dot">.</span></h1><p>把散落的资料，汇成有据可循的答案。</p></div>
+            <div class="model-status" id="model-status"><span class="status-dot" aria-hidden="true"></span><div><strong id="model-status-title">正在读取配置</strong><span id="model-status-detail">模型连接尚未检查</span></div></div>
+          </div>
+          <div class="notice status-notice" id="status-notice" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><p id="status-notice-text"></p><button type="button" class="text-button" id="status-notice-action">查看设置<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div>
+
+          <div class="workspace-grid">
+            <div class="conversation-column">
+              <section class="chat-card" aria-label="知识问答">
+                <div class="chat-card-header">
+                  <div class="mode-tabs" role="tablist" aria-label="回答模式">
+                    <button type="button" id="mode-agent" role="tab" aria-selected="false" aria-controls="chat-panel" tabindex="-1" data-mode="agent"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>Agent</span></button>
+                    <button type="button" id="mode-rag" role="tab" aria-selected="false" aria-controls="chat-panel" tabindex="-1" data-mode="rag"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg><span>RAG</span></button>
+                    <button type="button" id="mode-search" class="is-active" role="tab" aria-selected="true" aria-controls="chat-panel" tabindex="0" data-mode="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span>本地检索</span></button>
+                  </div>
+                  <button type="button" class="icon-button new-chat-button" id="new-chat" aria-label="开始新对话" title="开始新对话" disabled><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+                </div>
+                <div id="chat-panel" role="tabpanel" aria-labelledby="mode-search">
+                  <div class="mode-description"><span class="small-dot" aria-hidden="true"></span><p id="mode-description">直接检索文档原文，不调用语言模型。</p><span class="mode-caption" id="mode-caption">无需 API Key</span></div>
+                  <div class="inline-notice" id="mode-warning" hidden></div>
+                  <div class="conversation-scroll" id="conversation-scroll" tabindex="0" aria-label="当前对话记录">
+                    <div class="welcome" id="welcome">
+                      <div class="welcome-art" aria-hidden="true">
+                        <svg viewBox="0 0 180 116" fill="none"><ellipse cx="91" cy="100" rx="60" ry="9" fill="#eceee7"/><rect x="33" y="26" width="61" height="71" rx="9" transform="rotate(-13 33 26)" fill="#f6f5ef" stroke="#d5ded2"/><path d="m43 43 27-6M46 53l32-7M48 64l23-5" stroke="#bdcbbc" stroke-width="3" stroke-linecap="round"/><rect x="79" y="13" width="64" height="80" rx="9" transform="rotate(9 79 13)" fill="#e2f1e6" stroke="#a7c8ae"/><path d="m91 38 29 5M89 49l29 5M87 60l20 3" stroke="#72987e" stroke-width="3" stroke-linecap="round"/><rect x="97" y="62" width="33" height="33" rx="10" fill="#24564c"/><path d="m106 78 5 5 10-11" stroke="#d4f1d7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M148 38v12m-6-6h12M33 71v8m-4-4h8" stroke="#9bb7a2" stroke-width="2" stroke-linecap="round"/><circle cx="55" cy="15" r="3" fill="#d4dfbe"/><circle cx="148" cy="76" r="3" fill="#b8d1bf"/></svg>
+                      </div>
+                      <span class="welcome-kicker">给好问题，一个有出处的回答</span>
+                      <h2>你的下一次发现，从这里开始。</h2>
+                      <p class="welcome-description" id="welcome-description">选择一个问题试试，或写下你想了解的内容。</p>
+                      <div class="empty-library-callout" id="empty-library-callout" hidden><span>知识库还是空的。先放入几份资料吧。</span><button type="button" class="text-button" data-seed>载入示例<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div>
+                      <div class="starter-grid" aria-label="试试这些问题">
+                        <button type="button" class="starter-prompt" data-prompt="RAG 是什么？它如何让回答更可靠？"><span class="prompt-top"><span class="prompt-icon"><svg class="icon" aria-hidden="true"><use href="#i-bulb"/></svg></span><span>理解一个概念</span><svg class="icon prompt-arrow" aria-hidden="true"><use href="#i-arrow"/></svg></span><strong>RAG 如何让回答更可靠？</strong></button>
+                        <button type="button" class="starter-prompt" data-prompt="Agentic RAG 和普通 RAG 有什么区别？"><span class="prompt-top"><span class="prompt-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span><span>发现不同之处</span><svg class="icon prompt-arrow" aria-hidden="true"><use href="#i-arrow"/></svg></span><strong>Agent 与 RAG，有何不同？</strong></button>
+                        <button type="button" class="starter-prompt" data-prompt="一份文档是如何被切分、检索和引用的？"><span class="prompt-top"><span class="prompt-icon"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></span><span>串起知识脉络</span><svg class="icon prompt-arrow" aria-hidden="true"><use href="#i-arrow"/></svg></span><strong>从一份文档到一个答案</strong></button>
+                        <button type="button" class="starter-prompt" data-prompt="如何评估知识库回答的质量？有哪些值得注意的实践建议？"><span class="prompt-top"><span class="prompt-icon"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg></span><span>寻找实践方法</span><svg class="icon prompt-arrow" aria-hidden="true"><use href="#i-arrow"/></svg></span><strong>怎样判断一个回答的质量？</strong></button>
+                      </div>
+                    </div>
+                    <div id="turn-list"></div>
+                  </div>
+                  <form id="chat-form" class="composer" autocomplete="off">
+                    <label for="question" class="sr-only">向知识库提问</label>
+                    <textarea id="question" name="question" rows="2" maxlength="4000" placeholder="问问你的知识库，让答案有据可循…" aria-describedby="composer-help composer-error" required></textarea>
+                    <div class="composer-toolbar"><div class="retrieval-menu-wrap"><button type="button" class="scope-chip retrieval-chip" id="composer-retrieval" aria-haspopup="listbox" aria-expanded="false" aria-label="选择检索方式"><svg class="icon"><use href="#i-search"/></svg><span id="composer-retrieval-label">检索方式</span><svg class="icon scope-chevron"><use href="#i-chevron-down"/></svg></button><div class="retrieval-menu" id="retrieval-menu" role="listbox" aria-label="检索方式选项" hidden></div></div><button type="button" class="scope-chip" id="composer-scope"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span id="composer-scope-label">全部文档</span><svg class="icon scope-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg></button><div class="composer-send"><span class="keyboard-hint" aria-hidden="true">Enter 发送 <span>↵</span></span><button type="submit" class="button send-button" id="send-button"><span id="send-label">开始检索</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button></div></div>
+                    <p id="composer-error" class="form-error" role="alert" hidden></p>
+                  </form>
+                  <p class="chat-fineprint" id="composer-help">请核对引用原文。Shift + Enter 换行；对话仅保留在当前页面。</p>
+                </div>
+              </section>
+              <div class="workflow-strip" aria-label="使用步骤"><span><span class="workflow-number">01</span>放入你的资料</span><i aria-hidden="true"></i><span><span class="workflow-number">02</span>提出一个好问题</span><i aria-hidden="true"></i><span><span class="workflow-number">03</span>回到原文核对</span></div>
+            </div>
+
+            <aside class="workspace-aside" aria-label="检索与知识库配置">
+              <section class="config-card" id="workspace-config" aria-labelledby="config-heading">
+                <div class="card-heading"><h2 id="config-heading"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>工作台配置</h2><span class="subtle-tag">当前会话</span></div>
+                <div class="config-field"><label for="retrieval">检索方式</label><div class="select-wrap"><select id="retrieval"><option value="bm25">BM25 · 关键词检索</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div><p class="field-help" id="retrieval-description">按词语相关性寻找片段，无需向量模型。</p></div>
+                <div class="config-field top-k-field"><label for="top-k"><span>返回片段数 <span class="field-label-en">TOP K</span></span><output id="top-k-output" for="top-k">4</output></label><input id="top-k" type="range" min="1" max="8" value="4" aria-describedby="top-k-help"><div class="range-labels" id="top-k-help"><span>更聚焦</span><span>更全面</span></div></div>
+                <details class="config-details" id="scope-details"><summary><span>检索范围</span><span class="details-trailing"><span id="scope-summary">全部文档</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></span></summary><div class="scope-content"><fieldset class="scope-mode"><legend class="sr-only">选择检索范围</legend><label class="radio-label"><input type="radio" name="scope-mode" value="all" checked>全部文档</label><label class="radio-label"><input type="radio" name="scope-mode" value="selected">指定文档</label></fieldset><div id="scope-list" class="scope-list"></div><p class="field-help" id="scope-help">检索知识库中的所有文档。</p></div></details>
+                <details class="config-details tool-details" open><summary><span>Agent 工具</span><span class="details-trailing"><span id="tools-caption">仅 Agent 使用</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></span></summary><div id="tool-controls" class="tool-controls"><p class="field-help">正在读取可用工具…</p></div><p class="field-help tool-help">知识库检索始终开启；其他工具可按需选择。</p></details>
+              </section>
+
+              <section class="knowledge-card" aria-labelledby="knowledge-heading"><div class="card-heading"><h2 id="knowledge-heading">我的知识库</h2><svg class="icon" aria-hidden="true"><use href="#i-library"/></svg></div><div class="knowledge-stats"><div><strong data-document-count>—</strong><span>篇文档</span></div><div><strong data-chunk-count>—</strong><span>可检索片段</span></div></div><div id="knowledge-preview" class="knowledge-preview"><p>正在读取本地资料…</p></div><button type="button" class="text-button knowledge-manage" data-view="library">管理文档资料<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></section>
+              <div class="evidence-tip"><span class="tip-icon"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg></span><div><strong>每一个答案，都有来处</strong><p>点击回答中的 <span class="citation-example">S1</span> 查看原文。检索分数用于排序，不代表事实置信度。</p></div></div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="view-library" class="view" aria-labelledby="library-heading" hidden>
+          <div class="page-heading"><div><div class="eyebrow">A PLACE FOR EVERYTHING YOU KNOW.</div><h1 id="library-heading">给知识，一个安放之处<span class="heading-dot">.</span></h1><p>文档是答案的起点。让值得留下的内容，随时可被找到。</p></div><div class="page-count"><strong data-document-count>—</strong><span>篇资料，等待新的发现</span></div></div>
+          <section class="library-dropzone dropzone" id="library-dropzone" aria-label="导入资料，可拖放文件"><div class="dropzone-illustration"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span class="illustration-spark" aria-hidden="true">+</span></div><div class="dropzone-copy"><h2>把资料放进来，让答案长出来。</h2><p>拖放文件到这里，或选择本地文档</p><span class="format-tags"><span>Markdown</span><span>TXT</span><span>文字型 PDF</span><span class="upload-limit">单文件 ≤ <span data-upload-limit>10</span> MB</span></span></div><div class="dropzone-actions"><button type="button" class="button button-primary" data-upload-picker><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>选择文档</button><button type="button" class="text-button" data-seed>或载入示例资料<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div></section>
+          <div class="library-toolbar"><div class="library-title-group"><h2>所有文档 <span class="count-badge" id="library-count">—</span></h2><button type="button" class="text-button" id="upload-history" hidden>查看导入记录</button></div><div class="library-filters"><label class="search-field"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">按文档标题或文件名筛选</span><input type="search" id="library-filter" placeholder="搜索文档标题或文件名" autocomplete="off"></label><label class="select-wrap library-type-wrap"><span class="sr-only">按格式筛选</span><select id="library-type"><option value="all">全部格式</option><option value="md">Markdown</option><option value="txt">TXT</option><option value="pdf">PDF</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></label><button type="button" class="icon-button" id="refresh-library" aria-label="刷新文档列表" title="刷新文档列表"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div></div>
+          <div class="library-surface" id="library-surface" aria-live="polite"><div class="empty-state"><span class="spinner" aria-hidden="true"></span><h3>正在读取文档资料</h3><p>从本地知识库获取最新内容。</p></div></div>
+          <div class="library-bottom-note"><span><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>文档在服务器本地建立索引；相同内容不会重复导入。</span><span id="library-filter-summary"></span></div>
+        </section>
+
+        <section id="view-settings" class="view" aria-labelledby="settings-heading" hidden>
+          <div class="page-heading"><div><div class="eyebrow">YOUR SPACE. YOUR CONNECTIONS.</div><h1 id="settings-heading">让每一处连接，清晰可知<span class="heading-dot">.</span></h1><p>在服务器配置模型，在这里了解工作空间的真实状态。</p></div><button type="button" class="button button-secondary" id="refresh-status"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span>刷新配置状态</span></button></div>
+          <div class="settings-grid"><div class="settings-main">
+            <section class="settings-card" aria-labelledby="model-settings-heading"><div class="settings-card-heading"><span class="settings-icon"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg></span><div><h2 id="model-settings-heading">模型与连接</h2><p id="settings-model-description">Agent 与 RAG 使用服务器选择的模型提供方</p></div><span class="status-label" id="settings-model-badge">读取中</span></div><dl class="settings-facts"><div><dt>当前提供方</dt><dd id="settings-provider">正在读取</dd></div><div><dt>回答模型</dt><dd id="settings-model">—</dd></div><div><dt>服务器密钥</dt><dd id="settings-key">正在读取</dd></div><div><dt>连接 / 额度验证</dt><dd>未检查<span class="fact-note">配置状态不代表模型连接成功</span></dd></div></dl><div class="settings-notice"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><p id="settings-status-notice">浏览器只读取配置是否存在，不读取密钥，也不发起连接或余额测试。</p></div><details class="setup-details" open><summary><span>如何在服务器配置？</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary><ol class="setup-steps"><li><span>在项目根目录的 <code>.env</code> 文件中设置模型密钥。</span><pre class="code-block" id="model-env-example"># 正在读取当前提供方；配置示例不会包含真实密钥。</pre></li><li>保存后重启服务，再点击「刷新配置状态」。</li><li>回到工作台，选择 Agent 或 RAG 发起真实请求。</li></ol><p class="field-help" id="model-env-help">此处只展示所选提供方的配置示例，不是实际密钥或完整配置。请勿把密钥粘贴到问题或文档中。</p></details><details class="setup-details embedding-config"><summary><span>切换 OpenAI / DeepSeek</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary><p class="field-help">提供方只能在服务器 .env 中切换，浏览器不会保存密钥或修改配置。使用 OpenAI 官方 API 的示例：</p><pre class="code-block">CHAT_PROVIDER=openai
+OPENAI_API_KEY=your_api_key_here
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-6.1-terra
+OPENAI_REASONING_EFFORT=low</pre><p class="field-help">要切回 DeepSeek，改为以下配置；旧版项目未设置 CHAT_PROVIDER 时默认使用 DeepSeek：</p><pre class="code-block">CHAT_PROVIDER=deepseek
+DEEPSEEK_API_KEY=your_api_key_here
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-flash</pre><p class="field-help">只配置当前提供方的密钥即可。切换后重启服务并刷新配置状态；「已配置」仅表示密钥非空，不表示模型可访问、连接成功或额度充足。</p></details></section>
+            <section class="settings-card" aria-labelledby="embedding-heading"><div class="settings-card-heading"><span class="settings-icon settings-icon-sand"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg></span><div><h2 id="embedding-heading">检索与向量</h2><p>从关键词检索开始，按需启用语义检索</p></div></div><dl class="settings-facts"><div><dt>Embedding 提供方</dt><dd id="settings-embedding">—</dd></div><div><dt>可用检索方式</dt><dd id="settings-retrieval">正在读取</dd></div></dl><div class="retrieval-explain"><div><span class="method-tag">BM25</span><p>基于词语匹配的本地检索，不需要 Embedding 或语言模型密钥。</p></div><div><span class="method-tag">Vector</span><p>根据语义寻找相近内容。需先在服务器配置兼容的向量服务。</p></div><div><span class="method-tag">Hybrid</span><p>结合关键词与向量检索；只有服务器返回可用时才会出现在选项中。</p></div></div><p class="settings-footnote" id="embedding-setup-note">可选提供方为 OpenAI 兼容服务或 Ollama。首次向量检索会为选定文档建立并缓存向量，可能稍慢；文段会发送到配置的 Embedding 端点。本页面不收集任何服务密钥。</p><details class="setup-details embedding-config"><summary><span>查看服务器 Embedding 配置示例</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary><p class="field-help">默认完全离线，无需额外服务：</p><pre class="code-block">EMBEDDING_PROVIDER=none
+DEFAULT_RETRIEVAL=bm25</pre><p class="field-help">向量服务独立于回答模型配置，使用自己的 EMBEDDING_API_KEY。若使用同一 OpenAI 官方账号，可以手工填写与 OPENAI_API_KEY 相同的密钥，但程序不会自动复制、继承或转发回答模型密钥。使用第三方向量端点时，请填写该服务专用密钥。OpenAI 兼容向量服务示例：</p><pre class="code-block">EMBEDDING_PROVIDER=openai
+EMBEDDING_API_KEY=your_embedding_api_key_here
+EMBEDDING_BASE_URL=https://api.openai.com/v1
+EMBEDDING_MODEL=text-embedding-3-small
+DEFAULT_RETRIEVAL=hybrid</pre><p class="field-help">或者使用已安装相应模型的 Ollama：</p><pre class="code-block">EMBEDDING_PROVIDER=ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_EMBEDDING_MODEL=bge-m3
+DEFAULT_RETRIEVAL=hybrid</pre><p class="field-help">在服务器 .env 中选择一种方案，重启服务后刷新本页。显示「已配置」不代表已验证向量端点连接。</p></details></section>
+          </div><aside class="settings-aside">
+            <section class="privacy-card"><span class="privacy-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span><h2>连接透明，使用安心。</h2><p>密钥只在服务器设置。浏览器不会收集、保存或展示你的 API Key。</p><ul><li><strong>本地检索</strong><span>BM25 不调用语言模型，也不需要外部向量服务。</span></li><li><strong>模型回答</strong><span>Agent / RAG 会把问题、对话上下文及相关资料片段发送到所配置的模型服务。</span></li><li><strong>向量检索</strong><span>使用远程 Embedding 时，相关文本会发送到该服务；实际路径由服务器配置决定。</span></li></ul><p class="privacy-footer">导入或提问前，请确认你有权使用相关资料。</p></section>
+            <section class="settings-card compact-card"><div class="card-heading"><h2>先从本地检索开始</h2><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></div><p>没有配置模型也没关系。载入示例或导入文档，就可以检索原文、查看出处。</p><button type="button" class="button button-secondary full-width" id="try-local-search">前往本地检索<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></section>
+            <div class="settings-about"><span class="about-brand">知屿<span>.</span></span><div>KNOWLEDGE STUDIO <span id="settings-version"></span><p>为每一份知识，保留它的来处。</p></div></div>
+          </aside></div>
+        </section>
+      </main>
+      <footer class="main-footer"><span>知屿 <span class="footer-separator">/</span> KNOWLEDGE STUDIO</span><span>让知识连接，让思考发生。</span></footer>
+    </div>
+  </div>
+
+  <input type="file" id="file-input" accept=".md,.txt,.pdf,text/markdown,text/plain,application/pdf" multiple hidden>
+  <dialog id="upload-dialog" class="dialog upload-dialog" aria-labelledby="upload-dialog-title" aria-describedby="upload-dialog-description"><div class="dialog-heading"><div><span class="eyebrow">GROW YOUR KNOWLEDGE</span><h2 id="upload-dialog-title">为知识库添一份资料</h2><p id="upload-dialog-description">支持 Markdown、TXT 与文字型 PDF，每个文件不超过 <span data-upload-limit>10</span> MB。</p></div><button type="button" class="icon-button dialog-close" data-close-dialog="upload-dialog" aria-label="关闭导入窗口" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><div class="dialog-dropzone dropzone" id="upload-dropzone"><span class="upload-glyph"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg></span><h3>拖放文件到这里</h3><p>支持一次选择多个文件，逐个导入并显示结果。</p><button type="button" class="button button-secondary" data-upload-picker>选择本地文件<svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button></div><div class="upload-result-heading" id="upload-result-heading" hidden><h3>导入记录</h3><button type="button" class="text-button" id="clear-upload-results">清除已完成记录</button></div><ul class="upload-results" id="upload-results" aria-label="每个文件的导入结果"></ul><p class="upload-summary" id="upload-summary" role="status">扫描件或图片型 PDF 不含可提取的文字，暂不支持。</p><div class="dialog-footer"><p id="upload-footer-note">重复内容会自动跳过，不会重复建立索引。</p><button type="button" class="button button-primary" data-close-dialog="upload-dialog">完成</button></div></dialog>
+
+  <dialog id="preview-dialog" class="dialog preview-dialog" aria-labelledby="preview-title"><div class="dialog-heading"><div><span class="eyebrow">DOCUMENT READER</span><h2 id="preview-title">文档预览</h2><p id="preview-meta">正在读取原文…</p></div><button type="button" class="icon-button dialog-close" data-close-dialog="preview-dialog" aria-label="关闭文档预览" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><div class="preview-body" id="preview-body" tabindex="0" aria-label="文档原文片段"></div><div class="dialog-footer"><p>按索引片段展示原文；相邻片段可能存在重叠。</p><button type="button" class="button button-secondary" data-close-dialog="preview-dialog">关闭预览</button></div></dialog>
+
+  <dialog id="confirm-dialog" class="dialog confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-description"><div class="dialog-heading"><div><span class="confirm-glyph" id="confirm-glyph"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg></span><h2 id="confirm-title">确认删除文档？</h2></div><button type="button" class="icon-button dialog-close" data-close-dialog="confirm-dialog" aria-label="关闭确认窗口"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="confirm-description" id="confirm-description"></p><p class="form-error" id="confirm-error" role="alert" hidden></p><div class="dialog-footer"><button type="button" class="button button-secondary" data-close-dialog="confirm-dialog" autofocus>取消</button><button type="button" class="button button-danger" id="confirm-action">确认删除</button></div></dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <noscript><div class="noscript-notice">知屿需要启用 JavaScript 才能检索文档、上传资料与发送问题。页面不会在浏览器中收集 API 密钥。</div></noscript>
+</body>
+</html>
