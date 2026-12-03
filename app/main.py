@@ -1,6 +1,7 @@
 """Local-only FastAPI app. Run: uv run uvicorn app.main:app --host 127.0.0.1."""
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -44,6 +45,7 @@ from app.auth import AuthStore, LoginThrottle, User
 from app.config import Settings
 from app.embedding_models import embedding_status
 from app.engine import ChatEngine, ModelNotConfigured, ModelServiceError
+from app.facets import MAX_FILTER_QUERY_BYTES, parse_filter, summarize
 from app.ingest import DocumentError, parse_document
 from app.retrieval import RetrievalError, Retriever
 from app.schemas import TOOL_INFO, ChatRequest, ChatResponse
@@ -94,6 +96,14 @@ def seed_samples(store: KnowledgeStore, settings: Settings) -> dict[str, int]:
 def valid_document_id(document_id: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{32}", document_id):
         raise HTTPException(status_code=404, detail="文档不存在")
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    """json.loads hook: an object with a repeated key is an error, not "last one wins"."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("repeated key")
+    return result
 
 
 class BodyTooLarge(HTTPException):
@@ -341,8 +351,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/documents")
-    def documents(_user: User = Depends(current_user)):
-        return {"documents": store.list_documents()}
+    def documents(request: Request, _user: User = Depends(current_user)):
+        """The library, or with `?metadata_filter=<JSON>` the documents that filter matches.
+
+        The filter is the chat request's object, matched by the same code, so a client
+        can preview a filter without re-implementing the rules. Only a narrowing: the
+        same caller gets every document by leaving the parameter out.
+        """
+        given = request.query_params.getlist("metadata_filter")
+        if not given:
+            return {"documents": store.list_documents()}
+        try:
+            # One parameter, short enough for a request line (chat carries filters in a
+            # body), and JSON without a repeated key: nothing is dropped or merged quietly.
+            if len(given) > 1 or len(request.scope["query_string"]) > MAX_FILTER_QUERY_BYTES:
+                raise ValueError("repeated or oversized metadata_filter")
+            wanted = parse_filter(json.loads(given[0], object_pairs_hook=_unique_keys))
+        except (ValueError, RecursionError) as exc:
+            # Same fixed text as a rejected chat filter; the client's input is not echoed.
+            raise HTTPException(
+                status_code=422, detail="参数格式或范围不正确：metadata_filter"
+            ) from exc
+        if not wanted:
+            return {"documents": store.list_documents()}
+        return {"documents": store.list_documents(store.filter_documents(wanted))}
+
+    @app.get("/api/facets")
+    def facets(_user: User = Depends(current_user)):
+        # An aggregate of the metadata GET /api/documents already returns to the same users.
+        return summarize(found for _, found in store.document_facets())
 
     @app.post("/api/documents")
     async def upload_document(

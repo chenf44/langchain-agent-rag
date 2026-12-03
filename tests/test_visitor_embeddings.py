@@ -190,6 +190,29 @@ def test_only_the_selected_scope_is_embedded(settings, upstream):
     assert set(store.cached_vectors(FINGERPRINT)) == {c["id"] for c in store.chunks([fruit["id"]])}
 
 
+@pytest.mark.parametrize("mode", ["search", "retrieve"])
+def test_only_the_filtered_scope_is_embedded_with_the_visitors_key(settings, upstream, mode):
+    store = KnowledgeStore(settings.data_dir)
+    fruit = add(
+        store, settings, "fruit.md", "---\nkind: fruit\n---\n# 水果\n\n苹果和香蕉都是常见水果。"
+    )
+    add(store, settings, "apple.md", "---\nkind: device\n---\n# 苹果手机\n\n苹果手机不是水果。")
+    add(store, settings, "plain.md", "# 没有元数据\n\n苹果派是一种水果甜点。")
+    with TestClient(create_app(settings)) as client:
+        # A filter that matches nothing sends nothing to the provider, not even the question.
+        empty = ask(client, mode=mode, metadata_filter={"kind": ["none"]})
+        assert empty.status_code == 200 and empty.json()["scope_documents"] == 0
+        assert upstream.embeddings == [] and upstream.embedders == []
+
+        response = ask(client, mode=mode, metadata_filter={"kind": ["fruit"]})
+    assert response.status_code == 200, response.text
+    assert {source["document_id"] for source in response.json()["sources"]} == {fruit["id"]}
+    # The question and the one matching chunk; the other two documents were never sent.
+    assert upstream.embedded_documents() == ["# 水果\n\n苹果和香蕉都是常见水果。"]
+    assert all("kind" not in text for call in upstream.embeddings for text in call.inputs)
+    assert set(store.cached_vectors(FINGERPRINT)) == {c["id"] for c in store.chunks([fruit["id"]])}
+
+
 def test_bm25_request_never_uses_the_embedding_key(settings, upstream):
     library(settings)
     with TestClient(create_app(settings)) as client:

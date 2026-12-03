@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from app.embedding_models import VISITOR_EMBEDDING_PROVIDERS
+from app.facets import parse_filter
 
 TOOL_INFO = [
     {
@@ -96,6 +97,9 @@ class ChatRequest(BaseModel):
     retrieval: Literal["bm25", "vector", "hybrid"] = "bm25"
     top_k: int = Field(default=4, ge=1, le=8)
     document_ids: list[str] = Field(default_factory=list, max_length=500)
+    # {key: [value, ...]}: AND across keys, OR within a key. Narrows `document_ids`
+    # further; it is not a permission, since the client may leave it out.
+    metadata_filter: dict[str, list[str]] = Field(default_factory=dict)
     tools: list[str] = Field(default_factory=lambda: sorted(TOOL_NAMES), max_length=3)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=12)
     # Optional alternative to the server's model key for rag/agent; ignored otherwise.
@@ -125,6 +129,12 @@ class ChatRequest(BaseModel):
         ):
             raise ValueError("文档 ID 格式不正确")
         return list(dict.fromkeys(values))
+
+    @field_validator("metadata_filter", mode="before")
+    @classmethod
+    def validate_metadata_filter(cls, value: object) -> dict[str, list[str]]:
+        # Validated as a whole so error locations never echo client-supplied keys.
+        return parse_filter(value)
 
     @model_validator(mode="after")
     def validate_budget(self) -> "ChatRequest":
@@ -193,3 +203,6 @@ class ChatResponse(BaseModel):
     usage: dict[str, int] = Field(default_factory=dict)
     # Only for mode "retrieve" with evidence; then `answer` is empty.
     browser_prompt: BrowserPrompt | None = None
+    # How many documents this turn could read (selection ∩ metadata filter); None when it
+    # was the whole library. Lets a client see that a restriction was applied.
+    scope_documents: int | None = None

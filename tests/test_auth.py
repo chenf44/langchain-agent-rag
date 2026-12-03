@@ -46,6 +46,8 @@ def test_everything_but_sign_in_requires_a_session(team):
     for method, path in [
         ("GET", "/api/status"),
         ("GET", "/api/documents"),
+        ("GET", "/api/documents?metadata_filter=%7B%22domain%22%3A%5B%22x%22%5D%7D"),
+        ("GET", "/api/facets"),
         ("GET", "/api/auth/me"),
         ("POST", "/api/documents/seed"),
     ]:

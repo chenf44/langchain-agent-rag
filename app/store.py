@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import quote
 
+from app.facets import Facets, fold_filter, matches, stored_facets
 from app.ingest import DocumentError, PageSpan, ParsedDocument, search_text
 from app.tokenize import TERMS_VERSION, chunk_terms
 
@@ -239,18 +240,23 @@ class KnowledgeStore:
         return result
 
     def list_documents(self, ids: list[str] | None = None) -> list[dict]:
-        where = ""
-        params: list[str] = []
-        if ids:
-            where = f"WHERE d.id IN ({','.join('?' for _ in ids)})"
-            params = ids
+        """Documents in library order. `None` is the whole library; a list is exactly
+        those documents, so an empty list is nothing (never "everything")."""
+        query = """SELECT d.*, COUNT(c.id) AS chunks FROM documents d
+                   LEFT JOIN chunks c ON c.document_id=d.id {where} GROUP BY d.id"""
         with self.connect() as conn:
-            rows = conn.execute(
-                f"""SELECT d.*, COUNT(c.id) AS chunks FROM documents d
-                    LEFT JOIN chunks c ON c.document_id=d.id {where}
-                    GROUP BY d.id ORDER BY d.created_at, d.name""",
-                params,
-            ).fetchall()
+            if ids is None:
+                rows = conn.execute(
+                    query.format(where="") + " ORDER BY d.created_at, d.name"
+                ).fetchall()
+            else:
+                wanted = list(dict.fromkeys(ids))
+                rows = []
+                for start in range(0, len(wanted), _ID_BATCH):
+                    batch = wanted[start : start + _ID_BATCH]
+                    where = f"WHERE d.id IN ({','.join('?' for _ in batch)})"
+                    rows.extend(conn.execute(query.format(where=where), batch).fetchall())
+                rows.sort(key=lambda row: (row["created_at"], row["name"]))
         return [self._document(row) for row in rows]
 
     def get_document(self, document_id: str) -> dict | None:
@@ -435,9 +441,12 @@ class KnowledgeStore:
         return len(chunks)
 
     def chunks(self, document_ids: list[str] | None = None) -> list[dict]:
+        """Chunks of the whole library (`None`) or of exactly these documents."""
         where = ""
         params: list[str] = []
-        if document_ids:
+        if document_ids is not None:
+            if not document_ids:
+                return []  # an empty scope is nothing, not the whole library
             where = f"WHERE c.document_id IN ({','.join('?' for _ in document_ids)})"
             params = document_ids
         with self.connect() as conn:
@@ -454,13 +463,34 @@ class KnowledgeStore:
             row = conn.execute(
                 "SELECT document_id, position FROM chunks WHERE id=?", (chunk_id,)
             ).fetchone()
-        if row is None or (document_ids and row["document_id"] not in document_ids):
+        if row is None or (document_ids is not None and row["document_id"] not in document_ids):
             return []
         return [
             item
             for item in self.chunks([row["document_id"]])
             if abs(item["index"] - row["position"]) <= 1
         ]
+
+    def document_facets(self) -> list[tuple[str, Facets]]:
+        """Every document with its filterable metadata, in library order.
+
+        Read from `documents.metadata` on each call: there is no index to keep in step,
+        so a filter always agrees with what the documents API shows. A document without
+        filterable metadata is listed with no facets.
+        """
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, metadata FROM documents ORDER BY created_at, name"
+            ).fetchall()
+        return [(row["id"], stored_facets(row["metadata"])) for row in rows]
+
+    def filter_documents(self, metadata_filter: dict[str, list[str]]) -> list[str]:
+        """Ids of the documents matching a validated, non-empty filter, in library order."""
+        if not metadata_filter:
+            # "No filter" must be decided by the caller; here it would read as "match all".
+            raise ValueError("metadata_filter must not be empty")
+        wanted = fold_filter(metadata_filter)
+        return [doc_id for doc_id, found in self.document_facets() if matches(found, wanted)]
 
     def stats(self) -> dict[str, int]:
         with self.connect() as conn:

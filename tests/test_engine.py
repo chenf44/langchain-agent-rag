@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 
-from app.engine import ChatEngine, RunEvidence, finalize_citations, make_tools
+from app.engine import ChatEngine, RunEvidence, finalize_citations, make_tools, resolve_scope
 from app.ingest import parse_document
 from app.retrieval import Retriever
 from app.schemas import ChatRequest
@@ -164,7 +164,10 @@ def test_read_and_list_tools_respect_document_scope(system):
     )[0]
     evidence = RunEvidence()
     request = ChatRequest(message="RAG", mode="agent", document_ids=[permitted["id"]])
-    tools = {tool.name: tool for tool in make_tools(store, retriever, settings, request, evidence)}
+    scope = resolve_scope(store, request)
+    tools = {
+        tool.name: tool for tool in make_tools(store, retriever, settings, request, evidence, scope)
+    }
 
     async def run():
         listing = json.loads(await tools["list_documents"].ainvoke({}))

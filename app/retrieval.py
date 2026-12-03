@@ -283,7 +283,7 @@ class Retriever:
     def _scoped(
         snapshot: _Snapshot, document_ids: list[str] | None
     ) -> tuple[list[Entry], list[int] | None]:
-        if not document_ids:
+        if document_ids is None:  # an empty list is an empty scope, not the whole library
             return snapshot.entries, None
         wanted = set(document_ids)
         indices = [

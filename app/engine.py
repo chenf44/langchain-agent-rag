@@ -1,5 +1,6 @@
 """Actual LangChain Agent/RAG orchestration; offline mode remains visibly offline."""
 
+import asyncio
 import json
 import re
 import time
@@ -54,6 +55,14 @@ RAG_SYSTEM_PROMPT = """你是知屿，一个有证据意识的中文知识库助
 清楚区分原文事实、你的归纳和建议。引用只是可核查入口，不代表结论已自动验证。
 不要输出隐藏思维链；最终只给结论、必要说明和真实引用。中文回答，简洁实用。
 """
+
+# What a turn answers when its document scope is empty. Fixed text: nothing was searched
+# and no model was called, so there is nothing else to say.
+EMPTY_SCOPE_ANSWER = (
+    "当前检索范围和元数据筛选条件下没有任何文档，本轮没有检索，也没有调用语言模型。"
+    "请调整筛选条件或检索范围后重试。"
+)
+EMPTY_SCOPE_WARNING = "所选检索范围内没有符合元数据筛选的文档；系统不会自动扩大到全部文档。"
 
 
 class ModelNotConfigured(RuntimeError):
@@ -301,14 +310,44 @@ def evidence_json(sources: list[Source]) -> str:
     )
 
 
+def resolve_scope(store: KnowledgeStore, request: ChatRequest) -> list[str] | None:
+    """The documents one request may read, decided once from what the request carries.
+
+    Returns None for the whole library, otherwise exactly these ids: the selected
+    documents, narrowed by the metadata filter. The list can be empty, which means
+    nothing and must never be widened. The result is the `document_ids` argument of
+    every search of the request and the `scope` of make_tools; nothing else in this
+    module may read the request's selection or filter.
+
+    This narrows what a caller could read anyway. It is not access control: the caller
+    chooses the filter and may leave it out.
+    """
+    selected = request.document_ids
+    if selected:
+        existing = {doc["id"] for doc in store.list_documents(selected)}
+        if existing != set(selected):
+            raise ValueError("所选文档已被删除或不存在，请刷新文档列表后重试")
+    if not request.metadata_filter:
+        return list(selected) or None
+    matched = store.filter_documents(request.metadata_filter)
+    if selected:
+        chosen = set(selected)
+        matched = [document_id for document_id in matched if document_id in chosen]
+    return matched
+
+
 def make_tools(
     store: KnowledgeStore,
     retriever: Retriever,
     settings: Settings,
     request: ChatRequest,
     evidence: RunEvidence,
+    scope: list[str] | None,
     embedding: EmbeddingChoice | None = None,
 ):
+    """The agent's read-only tools. `scope` is resolve_scope's result and has no default:
+    None would mean the whole library, so it must be stated."""
+
     @tool
     async def search_knowledge(query: Annotated[str, Field(min_length=1, max_length=2000)]) -> str:
         """检索用户选定范围内的知识库。输入完整独立的问题，返回原文证据、chunk_id 和本轮来源编号。"""
@@ -319,7 +358,7 @@ def make_tools(
             query,
             mode=request.retrieval,
             top_k=request.top_k,
-            document_ids=request.document_ids,
+            document_ids=scope,
             embedding=embedding,
         )
         sources = evidence.register(results)
@@ -335,7 +374,7 @@ def make_tools(
         if chunk_id not in evidence.sources:
             evidence.record("read_chunk", "阅读上下文", "拒绝读取未检索的片段", start, 0)
             return "只能读取本轮检索已返回的 chunk_id。"
-        chunks = store.chunk_context(chunk_id, request.document_ids)
+        chunks = store.chunk_context(chunk_id, scope)
         sources = evidence.register(chunks)
         evidence.record(
             "read_chunk", "阅读上下文", evidence.sources[chunk_id].title, start, len(sources)
@@ -348,7 +387,7 @@ def make_tools(
         if not evidence.reserve_call(settings.max_tool_calls):
             return "工具调用预算已用完，请停止调用。"
         start = time.perf_counter()
-        docs = store.list_documents(request.document_ids)
+        docs = store.list_documents(scope)
         evidence.record("list_documents", "浏览文档目录", "当前允许访问的文档", start, len(docs))
         return json.dumps(
             {
@@ -430,10 +469,19 @@ class ChatEngine:
         model_name = self.settings.chat_model
         if visitor is not None:
             model_name = visitor.model or visitor_default_model(self.settings, visitor.provider)
-        if request.document_ids:
-            existing_ids = {doc["id"] for doc in self.store.list_documents(request.document_ids)}
-            if existing_ids != set(request.document_ids):
-                raise ValueError("所选文档已被删除或不存在，请刷新文档列表后重试")
+        # Resolved once, like the embedder: every search, tool and context read of this
+        # request, in any mode, is limited to this scope.
+        scope = await asyncio.to_thread(resolve_scope, self.store, request)
+        scope_documents = None if scope is None else len(scope)
+        if scope is not None and not scope:
+            # Nothing to search: no retrieval, no model call, and never the whole library.
+            return ChatResponse(
+                answer=EMPTY_SCOPE_ANSWER,
+                mode=request.mode,
+                warnings=[EMPTY_SCOPE_WARNING],
+                duration_ms=int((time.perf_counter() - start) * 1000),
+                scope_documents=0,
+            )
         evidence = RunEvidence()
         usage: dict[str, int] = {}
         browser_prompt = None
@@ -443,7 +491,7 @@ class ChatEngine:
                 request.message,
                 mode=request.retrieval,
                 top_k=request.top_k,
-                document_ids=request.document_ids,
+                document_ids=scope,
                 embedding=embedding,
             )
             sources = evidence.register(chunks)
@@ -476,7 +524,7 @@ class ChatEngine:
                 request.message,
                 mode=request.retrieval,
                 top_k=request.top_k,
-                document_ids=request.document_ids,
+                document_ids=scope,
                 embedding=embedding,
             )
             sources = evidence.register(chunks)
@@ -516,6 +564,7 @@ class ChatEngine:
                         warnings=evidence.warnings,
                         duration_ms=int((time.perf_counter() - start) * 1000),
                         usage=usage,
+                        scope_documents=scope_documents,
                     )
                 query = text_content(rewritten).strip()[:500] or request.message
                 evidence.record("rewrite_query", "补全检索问题", query, rewrite_start, 0)
@@ -524,7 +573,7 @@ class ChatEngine:
                 query,
                 mode=request.retrieval,
                 top_k=request.top_k,
-                document_ids=request.document_ids,
+                document_ids=scope,
                 embedding=embedding,
             )
             sources = evidence.register(chunks)
@@ -554,7 +603,7 @@ class ChatEngine:
             agent = create_agent(
                 model=model,
                 tools=make_tools(
-                    self.store, self.retriever, self.settings, request, evidence, embedding
+                    self.store, self.retriever, self.settings, request, evidence, scope, embedding
                 ),
                 middleware=[
                     ToolCallLimitMiddleware(
@@ -624,4 +673,5 @@ class ChatEngine:
             duration_ms=int((time.perf_counter() - start) * 1000),
             usage=usage,
             browser_prompt=browser_prompt,
+            scope_documents=scope_documents,
         )
