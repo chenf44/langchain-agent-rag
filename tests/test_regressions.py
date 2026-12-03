@@ -123,32 +123,39 @@ def test_ollama_errors_are_actionable_and_redacted(client, app, monkeypatch, err
     assert "private details" not in response.text
 
 
-def test_bm25_does_not_block_timeout_and_retains_worker_slot(settings, monkeypatch):
+def test_slow_index_rebuild_does_not_block_timeout_and_runs_once(settings, monkeypatch):
     store = KnowledgeStore(settings.data_dir)
     store.add_document(parse_document("test.md", b"# RAG\nRAG evidence", settings))
     started = threading.Event()
     release = threading.Event()
-    finished = threading.Event()
+    calls = []
+    original = store.indexed_chunks
 
-    def slow_bm25(query, chunks):
+    def slow_index():
+        calls.append(1)
         started.set()
         release.wait(2)
-        finished.set()
-        return []
+        return original()
 
-    monkeypatch.setattr("app.retrieval.bm25_rank", slow_bm25)
+    monkeypatch.setattr(store, "indexed_chunks", slow_index)
     retriever = Retriever(store, settings)
 
     async def run():
         try:
+            # The heavy rebuild runs off the event loop, so a request timeout still fires.
             with pytest.raises(TimeoutError):
                 async with asyncio.timeout(0.1):
                     await retriever.search("RAG")
             assert started.is_set()
-            assert retriever._lexical_lock.locked()
+            # Searches arriving during the rebuild wait for it instead of starting their own.
+            waiting = asyncio.gather(*(retriever.search("RAG") for _ in range(3)))
+            await asyncio.sleep(0.05)
+            release.set()
+            results = await waiting
+            assert all(result and result[0]["text"].startswith("# RAG") for result in results)
+            assert len(calls) == 1
         finally:
             release.set()
-            await asyncio.to_thread(finished.wait, 2)
 
     asyncio.run(run())
 

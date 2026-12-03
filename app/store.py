@@ -9,6 +9,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.ingest import DocumentError, ParsedDocument
+from app.tokenize import TERMS_VERSION, chunk_terms
+
+# SQLite's default limit on bound parameters is 32766; stay far below it per query.
+_ID_BATCH = 900
+
+
+def _bump_index_version(conn: sqlite3.Connection) -> None:
+    """Record that chunks changed, so every process rebuilds its in-memory index."""
+    conn.execute(
+        """INSERT INTO meta(key, value) VALUES ('index_version', '1')
+           ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"""
+    )
 
 
 class KnowledgeStore:
@@ -39,7 +51,12 @@ class KnowledgeStore:
                     position INTEGER NOT NULL,
                     text TEXT NOT NULL,
                     page INTEGER,
+                    terms TEXT,
                     UNIQUE(document_id, position)
+                );
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS embeddings (
                     chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
@@ -57,6 +74,17 @@ class KnowledgeStore:
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {ddl}")
+            # Term counts are filled lazily for chunks imported before they were stored.
+            if "terms" not in {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}:
+                conn.execute("ALTER TABLE chunks ADD COLUMN terms TEXT")
+            stored = conn.execute("SELECT value FROM meta WHERE key='terms_version'").fetchone()
+            if stored is None or stored[0] != str(TERMS_VERSION):
+                conn.execute("UPDATE chunks SET terms=NULL")
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('terms_version', ?)",
+                    (str(TERMS_VERSION),),
+                )
+                _bump_index_version(conn)
 
     @contextmanager
     def connect(self):
@@ -105,6 +133,13 @@ class KnowledgeStore:
     def add_document(
         self, document: ParsedDocument, *, is_sample: bool = False
     ) -> tuple[dict, bool]:
+        # Tokenize before taking the write lock; this is the expensive part of BM25 indexing.
+        terms = [
+            json.dumps(
+                chunk_terms(document.title, document.name, chunk["text"]), ensure_ascii=False
+            )
+            for chunk in document.chunks
+        ]
         with self.lock, self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
@@ -136,19 +171,30 @@ class KnowledgeStore:
                 ),
             )
             conn.executemany(
-                "INSERT INTO chunks VALUES (?,?,?,?,?)",
+                "INSERT INTO chunks(id, document_id, position, text, page, terms) VALUES (?,?,?,?,?,?)",
                 [
-                    (uuid.uuid4().hex, document_id, chunk["index"], chunk["text"], chunk["page"])
-                    for chunk in document.chunks
+                    (
+                        uuid.uuid4().hex,
+                        document_id,
+                        chunk["index"],
+                        chunk["text"],
+                        chunk["page"],
+                        term,
+                    )
+                    for chunk, term in zip(document.chunks, terms, strict=True)
                 ],
             )
+            _bump_index_version(conn)
         result = self.get_document(document_id)
         assert result is not None
         return result, False
 
     def delete_document(self, document_id: str) -> bool:
         with self.lock, self.connect() as conn:
-            return conn.execute("DELETE FROM documents WHERE id=?", (document_id,)).rowcount > 0
+            deleted = conn.execute("DELETE FROM documents WHERE id=?", (document_id,)).rowcount > 0
+            if deleted:
+                _bump_index_version(conn)
+            return deleted
 
     def raw_document(self, document_id: str) -> dict | None:
         """Return the document including internal `content` and parsed metadata."""
@@ -175,10 +221,10 @@ class KnowledgeStore:
         """
         with self.lock, self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if (
-                conn.execute("SELECT 1 FROM documents WHERE id=?", (document_id,)).fetchone()
-                is None
-            ):
+            owner = conn.execute(
+                "SELECT name, title FROM documents WHERE id=?", (document_id,)
+            ).fetchone()
+            if owner is None:
                 raise DocumentError("文档不存在或已被删除")
             total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             existing = conn.execute(
@@ -188,9 +234,19 @@ class KnowledgeStore:
                 raise DocumentError("已达到本地知识库容量限制，请删除不再需要的资料后重试")
             conn.execute("DELETE FROM chunks WHERE document_id=?", (document_id,))
             conn.executemany(
-                "INSERT INTO chunks VALUES (?,?,?,?,?)",
+                "INSERT INTO chunks(id, document_id, position, text, page, terms) VALUES (?,?,?,?,?,?)",
                 [
-                    (uuid.uuid4().hex, document_id, chunk["index"], chunk["text"], chunk["page"])
+                    (
+                        uuid.uuid4().hex,
+                        document_id,
+                        chunk["index"],
+                        chunk["text"],
+                        chunk["page"],
+                        json.dumps(
+                            chunk_terms(owner["title"], owner["name"], chunk["text"]),
+                            ensure_ascii=False,
+                        ),
+                    )
                     for chunk in chunks
                 ],
             )
@@ -198,6 +254,7 @@ class KnowledgeStore:
                 "UPDATE documents SET metadata=?, content=? WHERE id=?",
                 (json.dumps(metadata, ensure_ascii=False), content, document_id),
             )
+            _bump_index_version(conn)
         return len(chunks)
 
     def chunks(self, document_ids: list[str] | None = None) -> list[dict]:
@@ -235,12 +292,60 @@ class KnowledgeStore:
                 "chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
             }
 
-    def cached_vectors(self, fingerprint: str) -> dict[str, list[float]]:
+    def index_version(self) -> int:
+        """Changes whenever any chunk is added, removed or replaced, in any process."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key='index_version'").fetchone()
+        return int(row[0]) if row else 0
+
+    def indexed_chunks(self) -> list[tuple[dict, dict[str, int]]]:
+        """All chunks with their BM25 term counts, in the same order as `chunks()`.
+
+        Chunks imported before term counts were stored are tokenized once here and
+        written back, so the cost is paid on the first search after an upgrade only.
+        """
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT chunk_id, vector FROM embeddings WHERE fingerprint=?", (fingerprint,)
+                """SELECT c.id, c.document_id, c.position AS 'index', c.text, c.page,
+                    d.name, d.title, c.terms FROM chunks c JOIN documents d ON d.id=c.document_id
+                    ORDER BY d.created_at, c.position"""
             ).fetchall()
-        return {row["chunk_id"]: json.loads(row["vector"]) for row in rows}
+        result, backfill = [], []
+        for row in rows:
+            chunk = dict(row)
+            raw = chunk.pop("terms")
+            if raw is None:
+                terms = chunk_terms(chunk["title"], chunk["name"], chunk["text"])
+                backfill.append((json.dumps(terms, ensure_ascii=False), chunk["id"]))
+            else:
+                terms = json.loads(raw)
+            result.append((chunk, terms))
+        if backfill:
+            with self.lock, self.connect() as conn:
+                # Same content, so the index version is deliberately left unchanged.
+                conn.executemany("UPDATE chunks SET terms=? WHERE id=?", backfill)
+        return result
+
+    def cached_vectors(
+        self, fingerprint: str, chunk_ids: list[str] | None = None
+    ) -> dict[str, list[float]]:
+        if chunk_ids is None:
+            with self.connect() as conn:
+                rows = conn.execute(
+                    "SELECT chunk_id, vector FROM embeddings WHERE fingerprint=?", (fingerprint,)
+                ).fetchall()
+            return {row["chunk_id"]: json.loads(row["vector"]) for row in rows}
+        result: dict[str, list[float]] = {}
+        with self.connect() as conn:
+            for start in range(0, len(chunk_ids), _ID_BATCH):
+                batch = chunk_ids[start : start + _ID_BATCH]
+                rows = conn.execute(
+                    f"""SELECT chunk_id, vector FROM embeddings WHERE fingerprint=?
+                        AND chunk_id IN ({",".join("?" for _ in batch)})""",
+                    [fingerprint, *batch],
+                ).fetchall()
+                result.update({row["chunk_id"]: json.loads(row["vector"]) for row in rows})
+        return result
 
     def cache_vectors(self, fingerprint: str, entries: dict[str, list[float]]) -> None:
         with self.lock, self.connect() as conn:

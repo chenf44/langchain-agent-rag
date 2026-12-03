@@ -8,6 +8,7 @@ kept verbatim so product codes, function names and identifiers match exactly.
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
 
@@ -70,3 +71,12 @@ def tokenize(text: str) -> list[str]:
         else:
             tokens.extend(word for word in _segment_cjk(piece) if word not in STOP_WORDS)
     return tokens
+
+
+# Bump whenever tokenize() or chunk_terms() changes, so stored term counts are rebuilt.
+TERMS_VERSION = 1
+
+
+def chunk_terms(title: str, name: str, text: str) -> dict[str, int]:
+    """Term counts BM25 uses for one chunk; computed once at import, not per query."""
+    return dict(Counter(tokenize(f"{title} {name} {text}")))

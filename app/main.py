@@ -10,7 +10,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -126,6 +135,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if user is None:
             raise HTTPException(status_code=401, detail="请先登录")
         return user
+
+    async def embed_in_background(document_id: str) -> None:
+        # Runs after the upload response; the first semantic search then needs no embedding.
+        try:
+            await retriever.embed_document(document_id)
+        except Exception as exc:
+            # Not fatal: the next semantic search embeds whatever is still missing.
+            # Provider messages can contain keys or URLs, so only the type is logged.
+            logger.warning("background embedding skipped: %s", type(exc).__name__)
 
     def require_admin(user: User = Depends(current_user)) -> User:
         if not user.is_admin:
@@ -280,7 +298,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"documents": store.list_documents()}
 
     @app.post("/api/documents")
-    async def upload_document(file: UploadFile = File(...), _admin: User = Depends(require_admin)):
+    async def upload_document(
+        background: BackgroundTasks,
+        file: UploadFile = File(...),
+        _admin: User = Depends(require_admin),
+    ):
         try:
             content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
             if len(content) > settings.max_upload_mb * 1024 * 1024:
@@ -292,6 +314,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     parse_document, file.filename or "", content, settings
                 )
                 document, duplicate = await asyncio.to_thread(store.add_document, parsed)
+            if not duplicate and settings.embedding_provider != "none":
+                background.add_task(embed_in_background, document["id"])
             return {"document": document, "duplicate": duplicate}
         except DocumentError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
