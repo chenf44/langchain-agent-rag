@@ -1680,20 +1680,22 @@
     if (responseMode === 'search' && sources.length) {
       // Only the generated source label is clickable. Literal [Sx] inside document
       // text remains untouched, so a source cannot manufacture its own citations.
-      answer.append(node('p', '', `找到 ${sources.length} 个匹配片段。未调用语言模型；以下为原文摘录，可点击来源编号查看完整上下文。`));
+      answer.append(node('p', 'search-result-summary', `找到 ${sources.length} 个匹配片段。未调用语言模型；以下为原文摘录，可点击来源编号查看完整上下文。`));
       sources.forEach(source => {
         const excerpt = node('div', 'search-result-row');
         const heading = node('div', 'search-result-heading');
         appendCitedText(heading, `[${source.id}]`, sourceElements);
         heading.append(node('strong', '', text(source.title) || text(source.name)));
         const original = text(source.text);
-        excerpt.append(heading, node('p', '', original.slice(0, 220) + (original.length > 220 ? '…' : '')));
+        const passage = node('div', 'search-result-text');
+        renderMarkdown(passage, original.slice(0, 220) + (original.length > 220 ? '…' : ''));
+        excerpt.append(heading, passage);
         answer.append(excerpt);
       });
     } else if (responseMode === 'search') {
-      answer.textContent = response.answer;
+      answer.append(node('p', 'md-paragraph', response.answer));
     } else {
-      appendCitedText(answer, response.answer, sourceElements);
+      renderMarkdown(answer, response.answer, sourceElements);
     }
     element.append(answer);
     if (Array.isArray(response.warnings)) response.warnings.filter(warning => typeof warning === 'string').forEach(warning => {
@@ -1735,13 +1737,269 @@
     element.append(meta);
   }
 
+  // ---- A Markdown subset, rendered as DOM nodes ----
+  // Model answers and document text are untrusted. Every node is made with createElement
+  // and filled through textContent: no HTML string is ever parsed, a link never becomes an
+  // anchor, and HTML in the source stays visible as literal text. Supported: headings,
+  // paragraphs, lists, block quotes, fenced code, rules, bold, italic and inline code.
+  // Anything else, including malformed input, falls through as plain text.
+  const markdownLimits = { chars: 120000, blockDepth: 6, inlineDepth: 4, inlineChars: 20000, line: 2000 };
+  const fencePattern = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+  const headingPattern = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
+  const rulePattern = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+  const quotePattern = /^ {0,3}>[ \t]?(.*)$/;
+  const listPattern = /^( {0,3})([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
+  const escapablePattern = /[!-/:-@[-`{-~]/;
+  const wordPattern = /[\p{L}\p{N}]/u;
+
+  function renderMarkdown(target, content, citations = null) {
+    // Leading tabs count as indentation, like four spaces each.
+    const source = text(content).replace(/\r\n?/g, '\n').replace(/^\t+/gm, tabs => '    '.repeat(tabs.length));
+    const parsed = source.slice(0, markdownLimits.chars);
+    target.classList.add('markdown');
+    appendBlocks(target, parsed.split('\n'), citations, 0);
+    // Text beyond the limit is still shown, only not parsed.
+    if (source.length > parsed.length) target.append(node('p', 'md-paragraph', source.slice(parsed.length)));
+  }
+  function leadingSpaces(line) {
+    let count = 0;
+    while (line[count] === ' ') count++;
+    return count;
+  }
+  function startsBlock(line) {
+    if (line.length > markdownLimits.line) return false;
+    return fencePattern.test(line) || headingPattern.test(line) || rulePattern.test(line) || quotePattern.test(line) || listPattern.test(line);
+  }
+  function appendBlocks(target, lines, citations, depth) {
+    let paragraph = [];
+    const flush = () => {
+      if (!paragraph.length) return;
+      const element = node('p', 'md-paragraph');
+      appendInline(element, paragraph.join('\n'), citations, 0);
+      target.append(element);
+      paragraph = [];
+    };
+    let index = 0;
+    while (index < lines.length) {
+      const line = lines[index];
+      if (!line.trim()) { flush(); index++; continue; }
+      // Very long lines and structures nested past the limit are kept as plain text.
+      if (line.length > markdownLimits.line) { paragraph.push(line); index++; continue; }
+      const fence = fencePattern.exec(line);
+      if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        flush();
+        const closing = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \\t]*$`);
+        const code = [];
+        index++;
+        // An unclosed fence runs to the end of the text, as in CommonMark.
+        while (index < lines.length && !closing.test(lines[index])) code.push(lines[index++]);
+        index++;
+        const block = node('pre', 'md-code');
+        block.append(node('code', '', code.join('\n')));
+        target.append(block);
+        continue;
+      }
+      if (depth >= markdownLimits.blockDepth) { paragraph.push(line); index++; continue; }
+      const heading = headingPattern.exec(line);
+      if (heading) {
+        flush();
+        let title = heading[2].trim();
+        let end = title.length;
+        while (end && title[end - 1] === '#') end--;
+        if (end < title.length && (!end || /[ \t]/.test(title[end - 1]))) title = title.slice(0, end).trim();
+        // Content headings sit below the page's own h1–h3, whatever level the text asked for.
+        const element = node(`h${Math.min(6, heading[1].length + 3)}`, 'md-heading');
+        appendInline(element, title, citations, 0);
+        target.append(element);
+        index++;
+        continue;
+      }
+      if (rulePattern.test(line)) {
+        flush();
+        target.append(node('hr', 'md-rule'));
+        index++;
+        continue;
+      }
+      if (quotePattern.test(line)) {
+        flush();
+        const quoted = [];
+        let match;
+        while (index < lines.length && lines[index].length <= markdownLimits.line && (match = quotePattern.exec(lines[index]))) {
+          quoted.push(match[1]);
+          index++;
+        }
+        const element = node('blockquote', 'md-quote');
+        appendBlocks(element, quoted, citations, depth + 1);
+        target.append(element);
+        continue;
+      }
+      const first = listPattern.exec(line);
+      const ordered = Boolean(first) && /\d/.test(first[2]);
+      const number = ordered ? Number(first[2].slice(0, -1)) : 1;
+      // Inside a paragraph, "2024. …" or a bare "-" is a line of text, not a new list.
+      if (first && !(paragraph.length && (number !== 1 || !first[3].trim()))) {
+        flush();
+        const list = node(ordered ? 'ol' : 'ul', 'md-list');
+        if (number !== 1) list.start = number;
+        while (index < lines.length) {
+          const item = lines[index].length <= markdownLimits.line ? listPattern.exec(lines[index]) : null;
+          if (!item || /\d/.test(item[2]) !== ordered) break;
+          const width = item[1].length + item[2].length + 1;
+          const body = [item[3]];
+          index++;
+          while (index < lines.length) {
+            const next = lines[index];
+            if (!next.trim()) {
+              // A blank line stays in the item only when indented content follows it.
+              let ahead = index + 1;
+              while (ahead < lines.length && !lines[ahead].trim()) ahead++;
+              if (ahead >= lines.length || leadingSpaces(lines[ahead]) < 2) break;
+              body.push('');
+              index++;
+            } else if (leadingSpaces(next) >= 2) {
+              body.push(next.slice(Math.min(leadingSpaces(next), width)));
+              index++;
+            } else if (startsBlock(next)) {
+              break;
+            } else {
+              body.push(next);
+              index++;
+            }
+          }
+          const element = node('li');
+          appendBlocks(element, body, citations, depth + 1);
+          // A one-paragraph item needs no paragraph box of its own.
+          if (element.childNodes.length === 1 && element.firstChild.nodeName === 'P') element.replaceChildren(...element.firstChild.childNodes);
+          list.append(element);
+          let ahead = index;
+          while (ahead < lines.length && !lines[ahead].trim()) ahead++;
+          const following = ahead < lines.length && lines[ahead].length <= markdownLimits.line ? listPattern.exec(lines[ahead]) : null;
+          if (!following || /\d/.test(following[2]) !== ordered) break;
+          index = ahead;
+        }
+        target.append(list);
+        continue;
+      }
+      paragraph.push(line);
+      index++;
+    }
+    flush();
+  }
+  // The closing delimiter of *…*, **…**, _…_ or __…__, or -1. `from` is always the end of
+  // a delimiter run, so a failed search also rules out every later one (see `dead` below).
+  function emphasisClose(content, from, char, size) {
+    let index = from;
+    while ((index = content.indexOf(char, index)) !== -1) {
+      let run = 1;
+      while (content[index + run] === char) run++;
+      const before = content[index - 1];
+      const after = content[index + run];
+      const fits = size === 2 ? run >= 2 : run !== 2;
+      if (fits && before !== undefined && !/\s/.test(before) && !(char === '_' && after !== undefined && wordPattern.test(after))) return index + run - size;
+      index += run;
+    }
+    return -1;
+  }
+  function appendInline(target, content, citations, depth) {
+    if (depth >= markdownLimits.inlineDepth || content.length > markdownLimits.inlineChars) {
+      appendCitedText(target, content, citations);
+      return;
+    }
+    // Delimiters with no closer in the rest of the text; keeps hostile input linear.
+    const dead = new Set();
+    let plain = '';
+    let nextBracket = -2;
+    const flush = () => {
+      if (plain) appendCitedText(target, plain, citations);
+      plain = '';
+    };
+    let index = 0;
+    while (index < content.length) {
+      const char = content[index];
+      if (char === '\\' && index + 1 < content.length && escapablePattern.test(content[index + 1])) {
+        plain += content[index + 1];
+        index += 2;
+      } else if (char === '`') {
+        let run = 1;
+        while (content[index + run] === '`') run++;
+        let close = -1;
+        if (!dead.has(`\`${run}`)) {
+          let scan = index + run;
+          while ((scan = content.indexOf('`', scan)) !== -1) {
+            let length = 1;
+            while (content[scan + length] === '`') length++;
+            if (length === run) { close = scan; break; }
+            scan += length;
+          }
+          if (close < 0) dead.add(`\`${run}`);
+        }
+        if (close < 0) { plain += content.slice(index, index + run); index += run; continue; }
+        flush();
+        let code = content.slice(index + run, close).replace(/\n/g, ' ');
+        if (code.length > 2 && code.startsWith(' ') && code.endsWith(' ') && code.trim()) code = code.slice(1, -1);
+        target.append(node('code', 'md-inline-code', code));
+        index = close + run;
+      } else if (char === '*' || char === '_') {
+        let run = 1;
+        while (content[index + run] === char) run++;
+        const after = content[index + run];
+        const before = content[index - 1];
+        const opens = after !== undefined && !/\s/.test(after) && !(char === '_' && before !== undefined && wordPattern.test(before));
+        const size = run >= 2 ? 2 : 1;
+        const close = opens && !dead.has(char + size) ? emphasisClose(content, index + run, char, size) : -1;
+        if (close < 0) {
+          if (opens) dead.add(char + size);
+          plain += content.slice(index, index + run);
+          index += run;
+          continue;
+        }
+        flush();
+        const element = node(size === 2 ? 'strong' : 'em');
+        appendInline(element, content.slice(index + size, close), citations, depth + 1);
+        target.append(element);
+        index = close + size;
+      } else if (char === '[' || (char === '!' && content[index + 1] === '[')) {
+        const open = char === '!' ? index + 1 : index;
+        // Source labels such as [S1] belong to the citation pass, never to a link.
+        const label = /^\[S\d+\]/.test(content.slice(open, open + 12)) ? -1
+          : nextBracket >= open || nextBracket === -1 ? nextBracket : (nextBracket = content.indexOf(']', open + 1));
+        const end = label > open && content[label + 1] === '(' && !dead.has(')') ? content.indexOf(')', label + 2) : -1;
+        if (label > open && content[label + 1] === '(' && end < 0) dead.add(')');
+        const address = end > 0 ? content.slice(label + 2, end) : '';
+        if (end < 0 || label - open > 400 || address.length > 2000 || address.includes('\n')) {
+          plain += char;
+          index++;
+          continue;
+        }
+        // Links and images are written out as text: the label, then where it points.
+        flush();
+        appendInline(target, content.slice(open + 1, label), citations, depth + 1);
+        const destination = address.trim().split(/\s+/)[0].replace(/^<|>$/g, '');
+        if (destination && destination !== content.slice(open + 1, label)) target.append(node('span', 'md-link-target', `（${destination}）`));
+        index = end + 1;
+      } else {
+        plain += char;
+        index++;
+      }
+    }
+    flush();
+  }
+
+  // Plain text in which this turn's source labels become links to their source card.
+  // Without `sourceElements` (document text) nothing is linked, so a source cannot
+  // manufacture its own citations.
   function appendCitedText(target, content, sourceElements) {
-    const expression = /\[(S\d+)\]/g;
+    const plain = value => { if (value) target.append(document.createTextNode(value)); };
+    if (!sourceElements) { plain(content); return; }
+    const expression = /\[(S\d+)\]|\[来源未验证\]/g;
     let previous = 0;
     for (const match of content.matchAll(expression)) {
-      target.append(document.createTextNode(content.slice(previous, match.index)));
+      plain(content.slice(previous, match.index));
       const source = sourceElements.get(match[1]);
-      if (source) {
+      if (!match[1]) {
+        // The server's (or the page's) replacement for a label that named no source.
+        target.append(node('span', 'citation-unverified', match[0]));
+      } else if (source) {
         const link = node('a', 'citation-link', match[1]);
         link.href = `#${source.id}`;
         link.setAttribute('aria-label', `查看本轮来源 ${match[1]} 的原文`);
@@ -1754,10 +2012,10 @@
           window.setTimeout(() => source.classList.remove('is-highlighted'), 2600);
         });
         target.append(link);
-      } else target.append(document.createTextNode(match[0]));
+      } else plain(match[0]);
       previous = match.index + match[0].length;
     }
-    target.append(document.createTextNode(content.slice(previous)));
+    plain(content.slice(previous));
   }
 
   function createTrace(steps, mode) {
@@ -1798,7 +2056,9 @@
     body.append(metadata);
     // The heading path is context the server adds, so it is labelled and kept out of the quote.
     if (text(source.section)) body.append(node('p', 'source-section', `所在章节：${text(source.section)}`));
-    body.append(node('blockquote', 'source-excerpt', text(source.text, '服务器未返回原文。')));
+    const excerpt = node('blockquote', 'source-excerpt');
+    renderMarkdown(excerpt, text(source.text, '服务器未返回原文。'));
+    body.append(excerpt);
     if (typeof source.document_id === 'string') body.append(button('阅读整篇文档', 'text-button source-open-document', () => openPreview(source.document_id, text(source.chunk_id)), 'book'));
     card.append(summary, body);
     return card;
@@ -1845,7 +2105,9 @@
       result.chunks.forEach((chunk, index) => {
         const section = node('section', 'preview-chunk');
         const label = `片段 ${Math.floor(nonnegative(chunk.index, index)) + 1}${chunk.page !== null && chunk.page !== undefined ? ` · 第 ${chunk.page} 页` : ''}${text(chunk.section) ? ` · ${text(chunk.section)}` : ''}`;
-        section.append(node('h3', 'preview-chunk-heading', label), node('div', 'preview-chunk-text', text(chunk.text)));
+        const passage = node('div', 'preview-chunk-text');
+        renderMarkdown(passage, chunk.text);
+        section.append(node('h3', 'preview-chunk-heading', label), passage);
         if (highlightChunkId && chunk.id === highlightChunkId) {
           section.classList.add('is-highlighted');
           highlight = section;

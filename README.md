@@ -327,6 +327,8 @@ uv run python -m scripts.evaluate_retrieval
 # 另一个终端先启动服务，再执行浏览器验收；需要本机 Google Chrome。
 # 该脚本不会登录：请对一个 AUTH_REQUIRED=false 的独立测试实例运行。
 uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
+# 自带临时服务、离线运行：Markdown 渲染的结构与安全（回答、来源摘录、文档预览）。
+uv run python -m scripts.browser_presentation
 ```
 
 测试不使用真实密钥，不发外部模型请求。除了文档/API/检索测试，还用受控 `BaseChatModel` 验证真实 `create_agent` 图循环，并通过 HTTP MockTransport 验证 `ChatOpenAI` Responses 与 `ChatDeepSeek` 的工具序列化、用量及错误响应处理。这不是两家服务的真实账户验收。

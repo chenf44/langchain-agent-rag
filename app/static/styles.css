@@ -260,7 +260,7 @@ input[type="radio"], input[type="checkbox"] { accent-color: #597e47; margin: 0; 
 .search-result-row { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 .search-result-heading { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
 .search-result-heading strong { font-size: 14px; font-weight: 600; }
-.search-result-row > p { white-space: pre-wrap; margin: 0; color: #586c4e; font-size: 13px; line-height: 1.8; }
+.search-result-text { color: #4d6143; font-size: 13px; line-height: 1.8; }
 /* Each turn keeps its own source IDs and observable activity. */
 #turn-list { padding: 0 24px; }
 .chat-turn { padding: 24px 0 27px; border-bottom: 1px solid #edf1e6; scroll-margin-top: 20px; }
@@ -1267,3 +1267,26 @@ code { font-size: .95em; color: #7e9960; padding: 1px 4px; border-radius: 4px; b
 .embedding-key-reuse { font-size: 12px; font-weight: 500; line-height: 1.8; color: #4f663f; }
 .embedding-mode-hint { margin-top: 10px; font-size: 12px; line-height: 1.8; color: #826b3d; }
 .embedding-model-field select:disabled { opacity: .65; }
+
+/* ---------- Rendered Markdown (answers, source excerpts, document preview) ----------
+   This is content, not page structure: headings stay close to body size. */
+.markdown { white-space: normal; }
+.markdown > :first-child, .markdown li > :first-child, .md-quote > :first-child { margin-top: 0; }
+.markdown > :last-child, .markdown li > :last-child, .md-quote > :last-child { margin-bottom: 0; }
+.md-paragraph, .md-heading, .md-list li { white-space: pre-wrap; overflow-wrap: anywhere; }
+.md-paragraph { margin: 0 0 .75em; }
+.md-heading { margin: 1.15em 0 .45em; color: var(--ink); font-family: var(--font); font-size: 1em; font-weight: 650; line-height: 1.6; letter-spacing: 0; }
+h4.md-heading { font-size: 1.1em; }
+h5.md-heading { font-size: 1.05em; }
+.md-list { margin: 0 0 .75em; padding-left: 1.6em; }
+.md-list li { margin: .2em 0; }
+.md-list li::marker { color: #7f9670; }
+.md-list .md-list { margin: .2em 0; }
+.md-quote { margin: 0 0 .75em; padding: 1px 0 1px 12px; border-left: 3px solid #d6e5c8; color: #5b6e51; }
+.md-code { margin: 0 0 .85em; padding: 11px 13px; border: 1px solid #e1e9d6; border-radius: 7px; background: #f7faf1; color: #3f5338; font-size: .9em; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.md-code code { padding: 0; border-radius: 0; background: none; color: inherit; font-size: inherit; }
+.md-inline-code { color: #47603a; background: #eef3e6; }
+.md-rule { height: 0; margin: 1em 0; border: 0; border-top: 1px solid var(--line-strong); }
+.md-link-target { color: var(--muted); overflow-wrap: anywhere; }
+.citation-unverified { color: #806135; }
+.search-result-summary { margin: 0; }
