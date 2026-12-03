@@ -292,6 +292,9 @@
         temperature: nonnegative(prompt.temperature, 0.2),
       });
       for await (const chunk of stream) {
+        // The runtime clears a pending interrupt when a generation starts, so a stop
+        // clicked during prompt processing is repeated until it takes effect.
+        if (requestState.stopped) engine.interruptGenerate();
         const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
         const delta = text(choice?.delta?.content);
         if (delta) {
@@ -312,7 +315,7 @@
       turn.streamText = undefined;
     }
     const notes = [];
-    if (requestState.stopped || finish === 'abort') notes.push('已手动停止生成，以下回答不完整。');
+    if (finish === 'abort' || (requestState.stopped && finish !== 'stop')) notes.push('已手动停止生成，以下回答不完整。');
     else if (finish === 'length') notes.push('回答达到了长度上限，可能没有写完。');
     const result = finalizeBrowserAnswer(answer, retrieved, notes);
     const tokens = usage && Number.isFinite(Number(usage.prompt_tokens)) && Number.isFinite(Number(usage.completion_tokens))

@@ -675,7 +675,7 @@ def check_browser_model(browser, url, output):
     expect(warning(turn, "已手动停止生成")).to_have_count(1)
     expect(turn.locator(".answer-text:not(.is-streaming)")).to_contain_text("第一句")
     assert "第四句" not in turn.locator(".answer-text").inner_text()
-    assert stub_calls(page)["interrupts"] == 1
+    assert stub_calls(page)["interrupts"] >= 1
 
     # No evidence: the server's fixed answer is shown and the model is not asked.
     completions = len(stub_calls(page)["completions"])
