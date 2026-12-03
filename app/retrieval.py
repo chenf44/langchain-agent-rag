@@ -21,7 +21,7 @@ from langchain_core.embeddings import Embeddings
 
 from app.config import Settings
 from app.ingest import search_text
-from app.rerank import create_reranker
+from app.rerank import RerankBusy, RerankError, RerankTimeout, create_reranker
 from app.store import KnowledgeStore
 from app.tokenize import chunk_terms, tokenize
 
@@ -31,6 +31,20 @@ Entry = tuple[dict, dict[str, int], int]
 
 class RetrievalError(RuntimeError):
     """A retriever could not serve the request; never silently downgrade it."""
+
+    status_code = 502  # what the API answers with
+
+
+class RetrievalBusy(RetrievalError):
+    """A bounded stage has no free seat."""
+
+    status_code = 429
+
+
+class RetrievalTimeout(RetrievalError):
+    """A bounded stage missed its deadline."""
+
+    status_code = 504
 
 
 def _bm25(query: str, entries: list[Entry]) -> list[tuple[dict, float]]:
@@ -315,4 +329,20 @@ class Retriever:
         if not candidates:
             return []
         pool = candidates[: max(top_k, self.settings.rerank_top_n)]
-        return await asyncio.to_thread(self.reranker.rerank, query, pool, top_k)
+        return await self._rerank(query, pool, top_k)
+
+    async def _rerank(self, query: str, pool: list[dict], top_k: int) -> list[dict]:
+        # A failed, saturated or late rerank fails the search. Returning the un-reranked
+        # order instead would be exactly the silent downgrade RetrievalError rules out.
+        bounded = getattr(self.reranker, "arerank", None)
+        try:
+            if bounded is not None:
+                return await bounded(query, pool, top_k)
+            # none / coverage are short and pure Python; a plain thread hop is enough.
+            return await asyncio.to_thread(self.reranker.rerank, query, pool, top_k)
+        except RerankBusy as exc:
+            raise RetrievalBusy(str(exc)) from exc
+        except RerankTimeout as exc:
+            raise RetrievalTimeout(str(exc)) from exc
+        except RerankError as exc:
+            raise RetrievalError(str(exc)) from exc

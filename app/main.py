@@ -368,7 +368,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=400, detail="请求无法完成，请检查文档选择和模型配置"
             ) from exc
         except RetrievalError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         except AuthenticationError as exc:
             raise HTTPException(
                 status_code=502, detail="模型或 Embedding 服务认证失败，请检查本地 API Key 后重启"

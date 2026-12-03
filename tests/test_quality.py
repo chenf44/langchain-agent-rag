@@ -170,10 +170,10 @@ def test_no_reranker_is_passthrough(tmp_path):
 
 def test_cross_encoder_reranker_reorders(tmp_path, monkeypatch):
     class FakeCrossEncoder:
-        def __init__(self, model_name):
+        def __init__(self, model_name, max_length=None):
             self.model_name = model_name
 
-        def predict(self, pairs):
+        def predict(self, pairs, batch_size=32, show_progress_bar=None):
             return [0.1, 0.9]  # second candidate is more relevant
 
     # A stand-in module, so the test runs whether or not the optional extra is installed.

@@ -47,6 +47,15 @@ class Settings(BaseSettings):
     rerank_provider: Literal["none", "coverage", "cross_encoder"] = "coverage"
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
     rerank_top_n: int = Field(default=20, ge=1, le=200)
+    # Cross-encoder budget. Inference runs on one dedicated thread; the deadline covers
+    # the wait for that thread, the model load and the inference. A late rerank is an
+    # error, never a fallback to the un-reranked order.
+    rerank_timeout: float = Field(default=90, ge=1, le=300)
+    rerank_batch_size: int = Field(default=8, ge=1, le=64)
+    # Tokens per (query, passage) pair; text beyond it is not scored. Memory grows with
+    # batch_size * max_length**2. 1024 fits the default model and the default CHUNK_SIZE;
+    # a model with 512 positions needs 512.
+    rerank_max_length: int = Field(default=1024, ge=64, le=8192)
 
     data_dir: Path = PROJECT_ROOT / "data"
     sample_dir: Path = PROJECT_ROOT / "sample_docs"

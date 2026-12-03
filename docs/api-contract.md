@@ -89,7 +89,7 @@ Response:
 }
 ```
 
-`steps` is observable tool/retrieval activity, **not chain of thought**. Source scores are retriever-specific ranking scores, not confidence. `cited` reflects whether `[Sx]` was used in the answer, not proof that every claim is correct. Search responses have `model: null`, quote excerpts, and visibly say no language model was called. Each turn owns its source IDs; show references within that message, not from unrelated turns. Incomplete/invalid model outputs stop the run with a prominent answer prefix and warnings; partial text is not a completed answer. Provider failures return a redacted 502; refusals preserve visible refusal text, not hidden reasoning.
+`steps` is observable tool/retrieval activity, **not chain of thought**. Source scores are retriever-specific ranking scores, not confidence. `cited` reflects whether `[Sx]` was used in the answer, not proof that every claim is correct. Search responses have `model: null`, quote excerpts, and visibly say no language model was called. Each turn owns its source IDs; show references within that message, not from unrelated turns. Incomplete/invalid model outputs stop the run with a prominent answer prefix and warnings; partial text is not a completed answer. Provider failures return a redacted 502. Retrieval-stage failures use the status carried by the error, with the reason in `detail`: 502 by default, 504 when cross-encoder reranking misses `RERANK_TIMEOUT`, 429 when every rerank seat is held by unfinished work (after a timeout this means the rerank worker is stuck and the service needs a restart); the un-reranked order is never returned instead. Refusals preserve visible refusal text, not hidden reasoning.
 
 ## Interface direction
 
