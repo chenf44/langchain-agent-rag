@@ -1196,12 +1196,16 @@ h5.md-heading { font-size: 1.05em; }
 .select-wrap select:hover:not(:disabled), .mini-field input:hover:not(:disabled) { border-color: #b9ccac; }
 .inline-notice:not([hidden]) + .conversation-scroll { margin-top: 12px; border-top: 1px dashed #e9eddf; }
 .settings-card-heading > div { flex: 1 1 0; min-width: 0; }
+.library-dropzone { margin: 0 0 22px; }
+.library-toolbar { margin: 0 0 14px; }
 .search-field input::placeholder { font-size: inherit; }
 @media (max-width: 680px) {
   .app-shell { background: none; }
   .document-title { display: -webkit-box; overflow: hidden; white-space: normal; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.5; }
   .document-cell { align-items: flex-start; }
   .document-type-icon { margin-top: 4px; }
+  .settings-card-heading { flex-wrap: wrap; }
+  .settings-card-heading > div { flex-basis: calc(100% - 46px); }
 }
 @media print {
   .app-shell { background: none; }
