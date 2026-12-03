@@ -458,13 +458,13 @@
     renderBrowserModel();
     const chosen = options.find(item => item.value === state.answerModel);
     const help = {
-      server: `${chosen?.detail}。由服务器配置，密钥只在服务器。`,
-      browser: `${chosen?.detail}。服务器只做检索，回答在你的浏览器里生成；仅支持 RAG。`,
-      visitor: `支持 ${chosen?.detail}。用你自己的账户生成回答，Agent 与 RAG 都可用。`,
+      server: `${chosen?.detail}，由服务器配置。`,
+      browser: `${chosen?.detail}，在你的浏览器里生成回答；仅支持 RAG。`,
+      visitor: '用你自己的账户生成回答，Agent 与 RAG 都可用。',
     };
     assign('answer-model-help', help[state.answerModel] || (state.status
       ? 'Agent 与 RAG 需要回答模型；此实例目前只提供本地检索。'
-      : 'Agent 与 RAG 由这里选择的模型生成回答；本地检索不调用模型。'));
+      : 'Agent 与 RAG 由这里选择的模型生成回答。'));
     const form = byId('visitor-key-form');
     const providers = visitorProviders();
     form.hidden = state.answerModel !== 'visitor' || !providers.length;
@@ -482,7 +482,7 @@
     // Assign only when different so typing is never interrupted by a re-render.
     const keyInput = byId('visitor-api-key');
     if (keyInput.value !== state.visitor.apiKey) keyInput.value = state.visitor.apiKey;
-    keyInput.placeholder = `粘贴你自己的 ${provider.label} 密钥`;
+    keyInput.placeholder = `粘贴你自己的 ${provider.label} API Key`;
     const modelInput = byId('visitor-model');
     if (modelInput.value !== state.visitor.model) modelInput.value = state.visitor.model;
     modelInput.placeholder = text(provider.default_model) ? `留空使用 ${provider.default_model}` : '留空使用默认模型';
@@ -669,18 +669,19 @@
     const providers = embeddingProviders();
     const help = {
       none: providers.length || options.length > 1
-        ? '当前只有关键词检索。选择向量模型后，可使用向量检索与混合检索。'
+        ? '选择向量模型后，可使用向量检索与混合检索。'
         : '此实例没有可用的向量模型，只提供关键词检索。',
-      server: `${choice.model ? `${choice.model}。` : ''}由服务器配置，密钥只在服务器。`,
-      visitor: choice.kind === 'visitor' ? `${choice.provider.label} ${choice.model}。用你自己的 ${choice.provider.label} API Key 生成向量，三种回答模式都可用。` : '',
+      server: `${choice.model ? `${choice.model}，` : ''}由服务器配置。`,
+      visitor: choice.kind === 'visitor' ? `${choice.provider.label} ${choice.model}，用你自己的 API Key 生成向量。` : '',
     };
     assign('embedding-model-help', state.status ? help[choice.kind] : '向量检索与混合检索需要向量模型。');
-    // Shown before any choice is made: what a visitor's key would be used for, and how much.
-    const cost = byId('embedding-cost-note');
-    cost.hidden = !providers.length;
+    // Offered before any choice is made: what a visitor's key would be used for, and how
+    // much. The summary carries the essentials; the paragraph behind it has the numbers.
+    byId('embedding-cost').hidden = !providers.length;
     if (providers.length) {
       const names = providers.map(item => item.label).join(' / ');
-      cost.textContent = `选择「用我的 ${names} API Key」下的模型前请了解：你的 API Key 会被用来为知识库文本生成向量。知识库现有 ${pluralCount(state.status.documents)} 篇文档、${pluralCount(state.status.chunks)} 个片段，约 ${approximateChars(state.status.embedding_models?.library_chars)}；第一次向量检索时，检索范围内还没有向量的片段会全部发送给 ${names}（文档多时可能要重复发送同一问题几次才能完成），费用由你的账户承担。生成的向量缓存在本服务器，之后选择同一模型的人直接复用。`;
+      assign('embedding-cost-summary', `用自己的 API Key 时，文档片段会发给 ${names}，费用由你承担`);
+      assign('embedding-cost-note', `你的 API Key 会被用来为知识库文本生成向量。知识库现有 ${pluralCount(state.status.documents)} 篇文档、${pluralCount(state.status.chunks)} 个片段，约 ${approximateChars(state.status.embedding_models?.library_chars)}；第一次向量检索时，检索范围内还没有向量的片段会全部发送给 ${names}（文档多时可能要重复发送同一问题几次才能完成）。生成的向量缓存在本服务器，之后选择同一模型的人直接复用。`);
     }
     // The retrieval description names the embedder and whose key pays for it.
     updateRetrievalDescription();
@@ -694,20 +695,20 @@
     const reused = embeddingKeyReused(choice);
     const reuse = byId('embedding-key-reuse');
     reuse.hidden = !reused;
-    if (reused) reuse.textContent = `沿用你在「回答模型」中填写的 ${label} API Key，不需要再输入。它只在使用向量检索或混合检索提问时随请求发送。`;
+    if (reused) reuse.textContent = `沿用你在「回答模型」中填写的 ${label} API Key，不需要再输入。`;
     byId('embedding-key-field').hidden = reused;
     byId('embedding-remember-label').hidden = reused;
     assign('embedding-api-key-label', `${label} API Key`);
     // Assign only when different so typing is never interrupted by a re-render.
     const keyInput = byId('embedding-api-key');
     if (keyInput.value !== state.embedding.apiKey) keyInput.value = state.embedding.apiKey;
-    keyInput.placeholder = `粘贴你自己的 ${label} 密钥`;
+    keyInput.placeholder = `粘贴你自己的 ${label} API Key`;
     byId('embedding-remember').checked = state.embedding.remember;
     [keyInput, byId('embedding-remember')].forEach(element => { element.disabled = Boolean(state.inFlight); });
     const others = visitorProviders().filter(item => !providers.some(offered => offered.name === item.name)).map(item => item.label);
-    assign('embedding-key-help', reused
-      ? '密钥由本服务器转交服务商官方接口；服务器不保存、不记录。'
-      : `${others.length ? `${others.join(' 和 ')} 不提供向量模型，它们的 API Key 不能用在这里；需要一个 ${label} API Key。` : ''}密钥只在使用向量检索或混合检索提问时发给本服务器，由它转交 ${label} 官方接口；服务器不保存、不记录。不勾选「记住」时，密钥只留在本页内存，刷新即清除。`);
+    // The essentials stay next to the field; the full account sits behind a disclosure.
+    assign('embedding-key-help', `${!reused && others.length ? `${others.join(' 和 ')} 不提供向量模型，这里需要 ${label} API Key。` : ''}密钥不保存在服务器。`);
+    assign('embedding-key-more', `密钥只在使用向量检索或混合检索提问时发给本服务器，由它转交 ${label} 官方接口；服务器不保存、不记录。${reused ? '' : '不勾选「记住」时，密钥只留在本页内存，刷新即清除；勾选后保存在这个浏览器里，退出登录时删除。'}费用由你的账户承担。`);
     renderEmbeddingKeyError();
   }
   function renderEmbeddingKeyError(force = false) {
@@ -950,6 +951,7 @@
     document.title = `${viewLabels[view]} · 知屿`;
     if (updateHash && window.location.hash !== `#${view}`) window.history.pushState(null, '', `#${view}`);
     if (view === 'library') renderLibrary();
+    fitChatCard();
     if (focus) {
       byId('page-title').focus({ preventScroll: true });
       window.scrollTo({ top: 0, behavior: reducedMotion.matches ? 'instant' : 'smooth' });
@@ -1084,6 +1086,15 @@
     const maxMB = nonnegative(status?.limits?.upload_mb, 10) || 10;
     $$('[data-upload-limit]').forEach(element => { element.textContent = String(maxMB); });
     renderEmbeddingModel();
+    fitChatCard();
+  }
+
+  // The chat card fills the rest of the first screen, so the composer is visible without
+  // scrolling whatever sits above the card (status row, banner). CSS has a fallback.
+  function fitChatCard() {
+    const card = byId('chat-card');
+    if (state.view !== 'workspace' || !card.getClientRects().length) return;
+    card.style.setProperty('--chat-top', `${Math.round(card.getBoundingClientRect().top + window.scrollY)}px`);
   }
 
   function renderRetrieval() {
@@ -1095,7 +1106,7 @@
       select.append(option);
     });
     select.value = state.retrieval;
-    renderRetrievalChip();
+    updateComposerSummary();
     const maximum = Math.max(1, Math.min(8, Math.floor(nonnegative(state.status?.limits?.top_k, 8) || 8)));
     byId('top-k').max = String(maximum);
     if (Number(byId('top-k').value) > maximum) byId('top-k').value = String(maximum);
@@ -1103,20 +1114,17 @@
     updateRetrievalDescription();
   }
 
-  function renderRetrievalChip() {
-    assign('composer-retrieval-label', retrievalLabels[state.retrieval] || '检索方式');
-    const menu = byId('retrieval-menu');
-    menu.replaceChildren();
-    availableRetrievals().forEach(mode => {
-      const item = node('button', 'retrieval-menu-item');
-      item.type = 'button';
-      item.setAttribute('role', 'option');
-      item.setAttribute('aria-selected', String(mode === state.retrieval));
-      item.append(node('strong', '', retrievalLabels[mode]), node('small', '', (retrievalDescriptions[mode] || '').split('。')[0]));
-      if (mode === state.retrieval) item.classList.add('is-selected');
-      item.addEventListener('click', () => { setRetrieval(mode); closeRetrievalMenu(); byId('composer-retrieval').focus(); });
-      menu.append(item);
-    });
+  // What the next question will be run with, next to the send button. Read-only: the
+  // controls themselves live in the configuration panel, which this opens.
+  function updateComposerSummary() {
+    const scope = state.scope === 'selected' ? `已选 ${state.selectedDocuments.size} 篇文档` : '全部文档';
+    assign('composer-summary-label', `${retrievalLabels[state.retrieval]} · ${scope}`);
+    byId('composer-summary').setAttribute('aria-label', `检索设置：${retrievalLabels[state.retrieval]}，${scope}，返回 ${byId('top-k').value} 个片段。打开工作台配置`);
+  }
+  // Brings a control of the configuration panel into view and focuses it.
+  function revealConfig(control) {
+    control.scrollIntoView({ block: 'center', behavior: reducedMotion.matches ? 'instant' : 'smooth' });
+    control.focus({ preventScroll: true });
   }
   function setRetrieval(mode) {
     if (!Object.hasOwn(retrievalLabels, mode) || state.inFlight) return;
@@ -1124,36 +1132,21 @@
     state.retrievalTouched = true;
     const select = byId('retrieval');
     if (select.value !== mode) select.value = mode;
-    renderRetrievalChip();
+    updateComposerSummary();
     updateRetrievalDescription();
     renderStatus();
     renderMode();
   }
-  function closeRetrievalMenu() {
-    byId('retrieval-menu').hidden = true;
-    byId('composer-retrieval').setAttribute('aria-expanded', 'false');
-  }
-  function toggleRetrievalMenu() {
-    const menu = byId('retrieval-menu');
-    const willOpen = menu.hidden;
-    menu.hidden = !willOpen;
-    byId('composer-retrieval').setAttribute('aria-expanded', String(willOpen));
-    if (willOpen) {
-      const first = $('.retrieval-menu-item', menu);
-      if (first) first.focus();
-    }
-  }
-
   const retrievalDescriptions = {
-    bm25: '按词语相关性寻找片段，无需向量模型。',
-    vector: '按语义查找片段，需要向量模型。首次生成向量可能较慢。',
-    hybrid: '合并关键词检索与向量检索的结果，需要向量模型。',
+    bm25: '按词语匹配查找片段，不需要向量模型。',
+    vector: '按语义查找片段；首次生成向量可能较慢。',
+    hybrid: '合并关键词检索与向量检索的结果。',
   };
   function updateRetrievalDescription() {
     const embedding = sessionEmbedding();
     const own = embedding.kind === 'visitor' && state.retrieval !== 'bm25';
     assign('retrieval-description', own
-      ? `${state.retrieval === 'hybrid' ? '合并关键词检索与向量检索的结果' : '按语义查找片段'}；向量由 ${embedding.source} 生成。首次会为检索范围内的片段生成向量，可能较慢。`
+      ? `${state.retrieval === 'hybrid' ? '合并关键词检索与向量检索的结果' : '按语义查找片段'}。向量由 ${embedding.source} 生成，首次较慢。`
       : retrievalDescriptions[state.retrieval]);
   }
 
@@ -1195,7 +1188,7 @@
     const problem = state.mode !== 'search' && state.status ? answerModelProblem() : '';
     warning.hidden = !problem;
     if (problem) warning.textContent = `${labels[state.mode]} 需要回答模型：${problem}现在不会发起模型调用；可切换「本地检索」先查看原文。`;
-    assign('tools-caption', state.mode === 'agent' ? '按需调用' : '仅 Agent 使用');
+    byId('tool-group').hidden = state.mode !== 'agent';
   }
 
   function renderTools() {
@@ -1321,7 +1314,7 @@
     const selected = state.scope === 'selected';
     const label = selected ? `已选 ${state.selectedDocuments.size} 篇` : '全部文档';
     assign('scope-summary', label);
-    assign('composer-scope-label', label);
+    updateComposerSummary();
     assign('scope-help', selected
       ? state.selectedDocuments.size ? '只在勾选的文档中检索。' : '请至少勾选一篇文档；不会自动扩大到全部文档。'
       : '检索知识库中的所有文档。');
@@ -1444,9 +1437,6 @@
     $$('[data-prompt]').forEach(element => { element.disabled = busy; });
     $$('[data-mode]').forEach(element => { element.disabled = busy || !modeAvailable(element.dataset.mode); });
     $$('input[name="scope-mode"], #scope-list input').forEach(element => { element.disabled = busy; });
-    byId('composer-scope').disabled = busy;
-    byId('composer-retrieval').disabled = busy;
-    if (busy) closeRetrievalMenu();
     byId('welcome').hidden = Boolean(state.turns.length);
   }
   function fillQuestion(question) {
@@ -1488,9 +1478,9 @@
       composerError(`${labels[state.mode]} 需要回答模型：${answerModelProblem()}没有发起模型请求。也可以切换「本地检索」。`);
       if (state.answerModel === 'visitor') {
         renderVisitorKeyError(true);
-        byId('visitor-api-key').focus();
+        revealConfig(byId('visitor-api-key'));
       }
-      if (state.answerModel === 'browser' && !byId('browser-model-load').hidden) byId('browser-model-load').focus();
+      if (state.answerModel === 'browser' && !byId('browser-model-load').hidden) revealConfig(byId('browser-model-load'));
       return;
     }
     // The embedding key is needed, and sent, only when this question uses vectors.
@@ -1498,7 +1488,7 @@
     if (embedding.kind === 'visitor' && embeddingKeyProblem()) {
       composerError(`${retrievalLabels[state.retrieval]}需要向量模型的 API Key：${embeddingKeyProblem()}没有发起请求。也可以把「检索方式」改回关键词检索。`);
       renderEmbeddingKeyError(true);
-      byId('embedding-api-key').focus();
+      revealConfig(byId('embedding-api-key'));
       return;
     }
     const useBrowserModel = state.mode === 'rag' && state.answerModel === 'browser';
@@ -1514,6 +1504,7 @@
     if (state.scope === 'selected' && !state.selectedDocuments.size) {
       composerError('已选择「指定文档」，请至少勾选一篇文档，或改回「全部文档」。');
       byId('scope-details').open = true;
+      revealConfig(byId('scope-details').firstElementChild);
       return;
     }
     // Retain complete, recent user/assistant pairs within the server's history budget.
@@ -2366,31 +2357,13 @@
     byId('embedding-api-key').addEventListener('input', embeddingFieldChanged);
     byId('embedding-remember').addEventListener('change', embeddingFieldChanged);
     byId('retrieval').addEventListener('change', event => setRetrieval(event.target.value));
-    byId('top-k').addEventListener('input', event => assign('top-k-output', event.target.value));
+    byId('top-k').addEventListener('input', event => { assign('top-k-output', event.target.value); updateComposerSummary(); });
     $$('input[name="scope-mode"]').forEach(input => input.addEventListener('change', () => {
       state.scope = input.value;
       renderScope();
       hideComposerError();
     }));
-    byId('composer-retrieval').addEventListener('click', event => {
-      event.stopPropagation();
-      if (!state.inFlight) toggleRetrievalMenu();
-    });
-    byId('retrieval-menu').addEventListener('click', event => event.stopPropagation());
-    document.addEventListener('click', () => closeRetrievalMenu());
-    document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && !byId('retrieval-menu').hidden) {
-        closeRetrievalMenu();
-        byId('composer-retrieval').focus();
-      }
-    });
-    byId('composer-scope').addEventListener('click', () => {
-      closeRetrievalMenu();
-      byId('scope-details').open = true;
-      const summary = $('#scope-details > summary');
-      summary.focus();
-      summary.scrollIntoView({ block: 'center', behavior: reducedMotion.matches ? 'instant' : 'smooth' });
-    });
+    byId('composer-summary').addEventListener('click', () => revealConfig(byId('retrieval')));
     $$('[data-prompt]').forEach(prompt => prompt.addEventListener('click', () => fillQuestion(prompt.dataset.prompt)));
     byId('chat-form').addEventListener('submit', event => { event.preventDefault(); submitQuestion(); });
     byId('question').addEventListener('input', () => { hideComposerError(); resizeQuestion(); updateComposer(); });
@@ -2456,6 +2429,7 @@
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
       });
     });
+    window.addEventListener('resize', fitChatCard);
     window.addEventListener('beforeunload', event => {
       if (state.inFlight || state.uploadRunning) { event.preventDefault(); event.returnValue = ''; }
     });

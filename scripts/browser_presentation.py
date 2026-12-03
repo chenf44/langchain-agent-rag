@@ -351,6 +351,96 @@ def check_no_server_setup(page):
     assert page.locator("#view-settings pre:visible").count() == 0
 
 
+CLIPPED_OPTIONS = """select => {
+  const style = getComputedStyle(select);
+  const context = document.createElement('canvas').getContext('2d');
+  context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  return Array.from(select.options)
+    .filter(option => context.measureText(option.textContent).width > room)
+    .map(option => option.textContent);
+}"""
+
+
+def assert_options_fit(page):
+    """Every option of every panel select fits the closed control, so none is cut off."""
+    for name in ("#answer-model", "#visitor-provider", "#embedding-model", "#retrieval"):
+        select = page.locator(name)
+        if select.is_visible():
+            assert select.evaluate(CLIPPED_OPTIONS) == [], name
+
+
+def check_workbench_panel(browser, url, output):
+    """The configuration panel and the composer: one source of truth, scannable, fitting."""
+    for width in (1440, 1280):
+        page = browser.new_page(
+            viewport={"width": width, "height": 900}, device_scale_factor=1, reduced_motion="reduce"
+        )
+        watch = Watch(page)
+        page.goto(url, wait_until="networkidle")
+        # First screen: mode tabs, the conversation area and the composer, without scrolling.
+        for name in (".mode-tabs", "#conversation-scroll", "#question", "#send-button"):
+            box = page.locator(name).bounding_box()
+            assert box["y"] >= 0 and box["y"] + box["height"] <= 900, (width, name, box)
+        assert page.locator("#conversation-scroll").bounding_box()["height"] >= 240
+        assert page.evaluate("window.scrollY") == 0
+
+        # Tools belong to the Agent mode and are shown only there.
+        expect(page.locator("#mode-search")).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#tool-group")).to_be_hidden()
+        page.locator("#mode-agent").click()
+        expect(page.locator("#tool-group")).to_be_visible()
+        expect(page.locator("#tool-group .tool-row")).to_have_count(3)
+        page.locator("#mode-rag").click()
+        expect(page.locator("#tool-group")).to_be_hidden()
+        page.locator("#mode-search").click()
+
+        # Each key field keeps the essential statement in sight; the rest is one step away.
+        expect(page.locator("#answer-model")).to_have_value("visitor")
+        expect(page.locator("#visitor-key-help")).to_be_visible()
+        expect(page.locator("#visitor-key-help")).to_contain_text("密钥不保存在服务器")
+        more = page.locator("#visitor-key-form details")
+        expect(more.locator("p")).to_be_hidden()
+        more.locator("summary").focus()
+        page.keyboard.press("Enter")
+        expect(more.locator("p")).to_contain_text("服务器不保存、不记录")
+        expect(more.locator("p")).to_be_visible()
+        assert_options_fit(page)
+        page.locator("#embedding-model").select_option("visitor:openai:text-embedding-3-large")
+        expect(page.locator("#embedding-key-help")).to_be_visible()
+        expect(page.locator("#embedding-key-help")).to_contain_text("密钥不保存在服务器")
+        expect(page.locator("#embedding-key-form details p")).to_be_hidden()
+        assert_options_fit(page)
+
+        # The composer shows what a question will run with and opens the control for it.
+        summary = page.locator("#composer-summary")
+        expect(summary).to_have_text("关键词检索 · 全部文档")
+        page.locator("#retrieval").select_option("hybrid")
+        expect(summary).to_have_text("混合检索 · 全部文档")
+        page.locator("#scope-details summary").click()
+        page.locator('input[name="scope-mode"][value="selected"]').check()
+        page.locator("#scope-list input").first.check()
+        expect(summary).to_have_text("混合检索 · 已选 1 篇文档")
+        assert page.locator(".composer select, .composer [role='listbox']").count() == 0
+        summary.focus()
+        page.keyboard.press("Enter")
+        expect(page.locator("#retrieval")).to_be_focused()
+        assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
+        if output:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(output / f"workbench-panel-{width}.png"), full_page=True)
+        watch.assert_clean()
+        page.close()
+
+    # With a stub WebGPU the browser model is the default: its panel follows the same rule.
+    page, watch, _ = open_with_stub(browser, url)
+    expect(page.locator("#browser-model-panel")).to_be_visible()
+    expect(page.locator("#browser-model-panel details p")).to_be_hidden()
+    assert_options_fit(page)
+    watch.assert_clean()
+    page.close()
+
+
 def check_settings_as_visitor(browser, url, output):
     """Open demo, anonymous read-only visitor: what is in use and what can be chosen."""
     page = browser.new_page(viewport={"width": 1280, "height": 900}, reduced_motion="reduce")
@@ -438,6 +528,7 @@ def main():
             browser = playwright.chromium.launch(headless=True, **launch)
             with serve(root, "guest", auth_required=False, open_access_role="member") as (url, _):
                 check_markdown_answers(browser, url, args.output)
+                check_workbench_panel(browser, url, args.output)
                 check_settings_as_visitor(browser, url, args.output)
             with serve(root, "local", auth_required=False, open_access_role="admin") as (url, _):
                 check_markdown_documents(browser, url, args.output)
@@ -470,6 +561,11 @@ def main():
                     "visitor-and-member-see-no-server-setup",
                     "admin-setup-collapsed-by-default",
                     "role-wording-from-auth-me",
+                    "first-screen-without-scrolling",
+                    "agent-tools-only-in-agent-mode",
+                    "key-safety-statement-visible",
+                    "select-options-not-clipped",
+                    "composer-summary-opens-panel",
                     "no-console-errors-or-csp-violations",
                     "1280px",
                     "390px",

@@ -109,7 +109,7 @@
 
           <div class="workspace-grid">
             <div class="conversation-column">
-              <section class="chat-card" aria-label="知识问答">
+              <section class="chat-card" id="chat-card" aria-label="知识问答">
                 <div class="chat-card-header">
                   <div class="mode-tabs" role="tablist" aria-label="回答模式">
                     <button type="button" id="mode-agent" role="tab" aria-selected="false" aria-controls="chat-panel" tabindex="-1" data-mode="agent"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg><span>Agent</span></button>
@@ -138,7 +138,7 @@
                   <form id="chat-form" class="composer" autocomplete="off">
                     <label for="question" class="sr-only">向知识库提问</label>
                     <textarea id="question" name="question" rows="2" maxlength="4000" placeholder="输入你的问题…" aria-describedby="composer-help composer-error" required></textarea>
-                    <div class="composer-toolbar"><div class="retrieval-menu-wrap"><button type="button" class="scope-chip retrieval-chip" id="composer-retrieval" aria-haspopup="listbox" aria-expanded="false" aria-label="选择检索方式"><svg class="icon"><use href="#i-search"/></svg><span id="composer-retrieval-label">检索方式</span><svg class="icon scope-chevron"><use href="#i-chevron-down"/></svg></button><div class="retrieval-menu" id="retrieval-menu" role="listbox" aria-label="检索方式选项" hidden></div></div><button type="button" class="scope-chip" id="composer-scope"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span id="composer-scope-label">全部文档</span><svg class="icon scope-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg></button><div class="composer-send"><span class="keyboard-hint" aria-hidden="true">Enter 发送 <span>↵</span></span><button type="submit" class="button send-button" id="send-button"><span id="send-label">开始检索</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button></div></div>
+                    <div class="composer-toolbar"><button type="button" class="composer-summary" id="composer-summary" aria-controls="workspace-config"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span id="composer-summary-label">关键词检索 · 全部文档</span></button><div class="composer-send"><span class="keyboard-hint" aria-hidden="true">Enter 发送</span><button type="submit" class="button send-button" id="send-button"><span id="send-label">开始检索</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button></div></div>
                     <p id="composer-error" class="form-error" role="alert" hidden></p>
                   </form>
                   <p class="chat-fineprint" id="composer-help">回答可能有误，请对照来源原文核对。Shift + Enter 换行；对话只保留在当前页面，刷新后清除。</p>
@@ -148,45 +148,57 @@
 
             <aside class="workspace-aside" aria-label="工作台配置与知识库">
               <section class="config-card" id="workspace-config" aria-labelledby="config-heading">
-                <div class="card-heading"><h2 id="config-heading"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>工作台配置</h2><span class="subtle-tag">当前会话</span></div>
-                <div class="config-field answer-model-field">
-                  <label for="answer-model">回答模型</label>
+                <div class="card-heading"><h2 id="config-heading"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>工作台配置</h2><span class="subtle-tag">仅本次会话</span></div>
+                <div class="config-group answer-model-field">
+                  <label class="config-label" for="answer-model">回答模型</label>
                   <div class="select-wrap"><select id="answer-model" aria-describedby="answer-model-help"><option value="">正在读取…</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div>
-                  <p class="field-help" id="answer-model-help">Agent 与 RAG 由这里选择的模型生成回答；本地检索不调用模型。</p>
-                  <div class="browser-model-panel" id="browser-model-panel" role="group" aria-label="浏览器模型" hidden>
+                  <p class="field-help" id="answer-model-help">Agent 与 RAG 由这里选择的模型生成回答。</p>
+                  <div class="config-subform browser-model-panel" id="browser-model-panel" role="group" aria-label="浏览器模型" hidden>
                     <p class="browser-model-status" id="browser-model-status" role="status"></p>
                     <div class="progress-track" id="browser-model-progress" role="progressbar" aria-label="模型下载与加载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span id="browser-model-progress-bar"></span></div>
                     <p class="field-help browser-model-detail" id="browser-model-detail" hidden></p>
                     <div class="browser-model-actions"><button type="button" class="button button-secondary button-small" id="browser-model-load">下载并加载模型</button><button type="button" class="text-button" id="browser-model-cancel" hidden>取消</button><button type="button" class="text-button" id="browser-model-unload" hidden>卸载模型</button></div>
-                    <p class="field-help" id="browser-model-help">模型在你的浏览器里运行（WebGPU），服务器只负责检索。首次需下载约 1 GB，之后由浏览器缓存。小模型能力有限：只支持 RAG、不带对话历史，可能答错或不标注来源编号，请对照回答下方列出的片段核对。需要较新的桌面版 Chrome 或 Edge。</p>
+                    <p class="field-help" id="browser-model-help">首次需下载约 1 GB，之后由浏览器缓存。</p>
+                    <details class="hint-details"><summary>运行要求与限制</summary><p>模型通过 WebGPU 在你的浏览器里运行，服务器只负责检索；需要较新的桌面版 Chrome 或 Edge。小模型能力有限：只支持 RAG、不带对话历史，可能答错或不标注来源编号，请对照回答下方列出的片段核对。</p></details>
                   </div>
-                  <div class="visitor-key-form" id="visitor-key-form" role="group" aria-label="使用我的 API Key" hidden>
+                  <div class="config-subform visitor-key-form" id="visitor-key-form" role="group" aria-label="使用我的 API Key" hidden>
                     <div class="mini-field"><label for="visitor-provider">服务商</label><div class="select-wrap"><select id="visitor-provider"></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div></div>
-                    <div class="mini-field"><label for="visitor-api-key">API Key</label><input type="password" id="visitor-api-key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="300" placeholder="粘贴你自己的密钥" aria-describedby="visitor-key-help visitor-key-error"></div>
+                    <div class="mini-field"><label for="visitor-api-key">API Key</label><input type="password" id="visitor-api-key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="300" placeholder="粘贴你自己的 API Key" aria-describedby="visitor-key-help visitor-key-error"></div>
                     <div class="mini-field"><label for="visitor-model">模型<span class="field-label-en">可选</span></label><input type="text" id="visitor-model" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="64" placeholder="留空使用默认模型" aria-describedby="visitor-key-error"></div>
-                    <label class="radio-label visitor-remember"><input type="checkbox" id="visitor-remember">在这个浏览器记住密钥</label>
+                    <label class="radio-label visitor-remember"><input type="checkbox" id="visitor-remember">在这个浏览器记住</label>
                     <p class="form-error" id="visitor-key-error" role="alert" hidden></p>
-                    <p class="field-help" id="visitor-key-help">密钥只随每次提问发给本服务器，由它转交所选服务商；服务器不保存、不记录。不勾选「记住」时，密钥只留在本页内存，刷新即清除。费用由你的账户承担。</p>
+                    <p class="field-help key-safety" id="visitor-key-help"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>密钥不保存在服务器，只随提问转交所选服务商。</span></p>
+                    <details class="hint-details"><summary>密钥如何使用</summary><p>密钥只随每次提问发给本服务器，由它转交所选服务商；服务器不保存、不记录。不勾选「记住」时，密钥只留在本页内存，刷新即清除；勾选后保存在这个浏览器里，退出登录时删除。费用由你的账户承担。</p></details>
                   </div>
                 </div>
-                <div class="config-field embedding-model-field">
-                  <label for="embedding-model">向量模型</label>
-                  <div class="select-wrap"><select id="embedding-model" aria-describedby="embedding-model-help embedding-cost-note"><option value="none">不使用（仅关键词检索）</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div>
+                <div class="config-group embedding-model-field">
+                  <label class="config-label" for="embedding-model">向量模型</label>
+                  <div class="select-wrap"><select id="embedding-model" aria-describedby="embedding-model-help embedding-cost-summary"><option value="none">不使用</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div>
                   <p class="field-help" id="embedding-model-help">向量检索与混合检索需要向量模型。</p>
-                  <p class="field-help embedding-cost-note" id="embedding-cost-note" hidden></p>
-                  <div class="visitor-key-form" id="embedding-key-form" role="group" aria-label="向量模型使用的 API Key" hidden>
+                  <details class="hint-details" id="embedding-cost" hidden><summary id="embedding-cost-summary">用自己的 API Key 时的费用与数据</summary><p id="embedding-cost-note"></p></details>
+                  <div class="config-subform visitor-key-form" id="embedding-key-form" role="group" aria-label="向量模型使用的 API Key" hidden>
                     <p class="embedding-key-reuse" id="embedding-key-reuse" hidden></p>
-                    <div class="mini-field" id="embedding-key-field"><label for="embedding-api-key" id="embedding-api-key-label">API Key</label><input type="password" id="embedding-api-key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="300" placeholder="粘贴你自己的密钥" aria-describedby="embedding-key-help embedding-key-error"></div>
-                    <label class="radio-label visitor-remember" id="embedding-remember-label"><input type="checkbox" id="embedding-remember">在这个浏览器记住这个密钥</label>
+                    <div class="mini-field" id="embedding-key-field"><label for="embedding-api-key" id="embedding-api-key-label">API Key</label><input type="password" id="embedding-api-key" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="300" placeholder="粘贴你自己的 API Key" aria-describedby="embedding-key-help embedding-key-error"></div>
+                    <label class="radio-label visitor-remember" id="embedding-remember-label"><input type="checkbox" id="embedding-remember">在这个浏览器记住</label>
                     <p class="form-error" id="embedding-key-error" role="alert" hidden></p>
-                    <p class="field-help" id="embedding-key-help"></p>
+                    <p class="field-help key-safety"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span id="embedding-key-help">密钥不保存在服务器。</span></p>
+                    <details class="hint-details"><summary>密钥如何使用</summary><p id="embedding-key-more"></p></details>
                   </div>
                   <p class="embedding-mode-hint" id="embedding-mode-hint" role="status" hidden></p>
                 </div>
-                <div class="config-field"><label for="retrieval">检索方式</label><div class="select-wrap"><select id="retrieval"><option value="bm25">关键词检索</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div><p class="field-help" id="retrieval-description">按词语相关性寻找片段，无需向量模型。</p></div>
-                <div class="config-field top-k-field"><label for="top-k"><span>返回片段数</span><output id="top-k-output" for="top-k">4</output></label><input id="top-k" type="range" min="1" max="8" value="4" aria-describedby="top-k-help"><div class="range-labels" id="top-k-help"><span>更聚焦</span><span>更全面</span></div></div>
-                <details class="config-details" id="scope-details"><summary><span>检索范围</span><span class="details-trailing"><span id="scope-summary">全部文档</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></span></summary><div class="scope-content"><fieldset class="scope-mode"><legend class="sr-only">选择检索范围</legend><label class="radio-label"><input type="radio" name="scope-mode" value="all" checked>全部文档</label><label class="radio-label"><input type="radio" name="scope-mode" value="selected">指定文档</label></fieldset><div id="scope-list" class="scope-list"></div><p class="field-help" id="scope-help">检索知识库中的所有文档。</p></div></details>
-                <details class="config-details tool-details" open><summary><span>Agent 工具</span><span class="details-trailing"><span id="tools-caption">仅 Agent 使用</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></span></summary><div id="tool-controls" class="tool-controls"><p class="field-help">正在读取可用工具…</p></div><p class="field-help tool-help">知识库检索始终开启；其他工具可按需选择。</p></details>
+                <div class="config-group">
+                  <label class="config-label" for="retrieval">检索方式</label>
+                  <div class="select-wrap"><select id="retrieval" aria-describedby="retrieval-description"><option value="bm25">关键词检索</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div>
+                  <p class="field-help" id="retrieval-description">按词语匹配查找片段，不需要向量模型。</p>
+                  <div class="top-k-field"><label class="config-label" for="top-k"><span>返回片段数</span><output id="top-k-output" for="top-k">4</output></label><input id="top-k" type="range" min="1" max="8" value="4" aria-describedby="top-k-help"><div class="range-labels" id="top-k-help"><span>更聚焦</span><span>更全面</span></div></div>
+                  <details class="config-details" id="scope-details"><summary><span>检索范围</span><span class="details-trailing"><span id="scope-summary">全部文档</span><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></span></summary><div class="scope-content"><fieldset class="scope-mode"><legend class="sr-only">选择检索范围</legend><label class="radio-label"><input type="radio" name="scope-mode" value="all" checked>全部文档</label><label class="radio-label"><input type="radio" name="scope-mode" value="selected">指定文档</label></fieldset><div id="scope-list" class="scope-list"></div><p class="field-help" id="scope-help">检索知识库中的所有文档。</p></div></details>
+                </div>
+                <!-- Tools belong to the Agent mode only; the group is hidden in the other two. -->
+                <div class="config-group tool-group" id="tool-group" role="group" aria-labelledby="tool-heading" hidden>
+                  <h3 class="config-label" id="tool-heading">Agent 工具</h3>
+                  <div id="tool-controls" class="tool-controls"><p class="field-help">正在读取可用工具…</p></div>
+                  <p class="field-help tool-help">知识库检索始终开启；其他工具可按需关闭。</p>
+                </div>
               </section>
 
               <section class="knowledge-card" aria-labelledby="knowledge-heading"><div class="card-heading"><h2 id="knowledge-heading">知识库</h2><svg class="icon" aria-hidden="true"><use href="#i-library"/></svg></div><div class="knowledge-stats"><div><strong data-document-count>—</strong><span>篇文档</span></div><div><strong data-chunk-count>—</strong><span>可检索片段</span></div></div><div id="knowledge-preview" class="knowledge-preview"><p>正在读取文档列表…</p></div><button type="button" class="text-button knowledge-manage" data-view="library">打开文档资料库<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></section>

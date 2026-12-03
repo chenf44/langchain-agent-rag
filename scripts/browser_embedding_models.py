@@ -124,8 +124,15 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     expect(page.locator("#embedding-model")).to_have_value("none")
     assert option_values(page, "#retrieval") == ["bm25"]
     expect(page.locator("#embedding-key-form")).to_be_hidden()
-    # Before choosing: whose key, what it is used for, and roughly how much text.
+    # Before choosing: whose key and who pays, in one visible line; what it is used for
+    # and roughly how much text, one click (or Enter) behind it.
+    summary = page.locator("#embedding-cost-summary")
+    expect(summary).to_be_visible()
+    expect(summary).to_contain_text("文档片段会发给 OpenAI，费用由你承担")
     note = page.locator("#embedding-cost-note")
+    expect(note).to_be_hidden()
+    summary.focus()
+    page.keyboard.press("Enter")
     expect(note).to_be_visible()
     expect(note).to_contain_text("你的 API Key 会被用来为知识库文本生成向量")
     expect(note).to_contain_text(f"{status['documents']} 篇文档、{status['chunks']} 个片段")
@@ -447,7 +454,7 @@ def check_switch_off(browser, url):
     page.reload(wait_until="networkidle")
     assert option_values(page, "#embedding-model") == ["none"]
     assert option_values(page, "#retrieval") == ["bm25"]
-    expect(page.locator("#embedding-cost-note")).to_be_hidden()
+    expect(page.locator("#embedding-cost")).to_be_hidden()
     expect(page.locator("#embedding-key-form")).to_be_hidden()
     expect(page.locator("#embedding-model-help")).to_contain_text("只提供关键词检索")
     assert stored(page) is None
