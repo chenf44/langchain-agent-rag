@@ -1562,6 +1562,8 @@
     state.inFlight = requestState;
     state.modeTouched = true;
     state.turns.push(turn);
+    // In a one-column layout an open panel would keep the answer far down the page.
+    if (compactLayout.matches && state.configOpen) setConfigOpen(false);
     renderTurn(turn);
     renderTools();
     renderAnswerModel();
@@ -2075,7 +2077,7 @@
     if (typeof source.score === 'number' && Number.isFinite(source.score)) metadata.append(node('span', '', `检索分数 ${source.score.toFixed(3)}`));
     body.append(metadata);
     // The heading path is context the server adds, so it is labelled and kept out of the quote.
-    if (text(source.section)) body.append(node('p', 'source-section', `所在章节：${text(source.section)}`));
+    if (text(source.section)) body.append(node('p', 'source-chapter', `所在章节：${text(source.section)}`));
     const excerpt = node('blockquote', 'source-excerpt');
     renderMarkdown(excerpt, text(source.text, '服务器未返回原文。'));
     body.append(excerpt);

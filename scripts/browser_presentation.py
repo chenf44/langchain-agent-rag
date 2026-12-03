@@ -176,6 +176,7 @@ def check_markdown_answers(browser, url, output):
     expect(page.locator(".chat-turn").last.locator(".source-card").first).to_have_attribute(
         "open", ""
     )
+    assert_readable(page, "markdown answer")
     if output:
         page.locator(".chat-turn").last.screenshot(path=str(output / "markdown-answer-1280.png"))
 
@@ -434,6 +435,8 @@ def check_workbench_panel(browser, url, output):
         page.keyboard.press("Enter")
         expect(page.locator("#retrieval")).to_be_focused()
         assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
+        page.locator("#mode-agent").click()
+        assert_readable(page, f"workbench {width}")
         if output:
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=str(output / f"workbench-panel-{width}.png"), full_page=True)
@@ -463,10 +466,63 @@ SMALL_TARGETS = """() => {
 }"""
 
 
+# Visible text below WCAG AA contrast (4.5:1, or 3:1 for large text) against the nearest
+# opaque background, or smaller than 11 px. Disabled controls are exempt.
+LOW_CONTRAST = """() => {
+  const parse = value => {
+    const parts = value.match(/rgba?\\(([^)]+)\\)/)[1].split(/[,\\s/]+/).filter(Boolean).map(Number);
+    return { r: parts[0], g: parts[1], b: parts[2], a: parts.length > 3 ? parts[3] : 1 };
+  };
+  const linear = value => (value /= 255) <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  const luminance = c => 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+  const over = (top, bottom) => ({
+    r: top.r * top.a + bottom.r * (1 - top.a),
+    g: top.g * top.a + bottom.g * (1 - top.a),
+    b: top.b * top.a + bottom.b * (1 - top.a),
+    a: 1,
+  });
+  const surface = element => {
+    const layers = [];
+    for (let node = element; node; node = node.parentElement) {
+      const color = parse(getComputedStyle(node).backgroundColor);
+      if (color.a > 0) layers.push(color);
+      if (color.a === 1) break;
+    }
+    return layers.reverse().reduce((base, layer) => over(layer, base), { r: 255, g: 255, b: 255, a: 1 });
+  };
+  const failures = new Set();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const element = walker.currentNode.parentElement;
+    if (!walker.currentNode.textContent.trim() || !element.getClientRects().length) continue;
+    if (element.closest('[disabled], .sr-only, option, .document-type-icon')) continue;
+    const style = getComputedStyle(element);
+    let opacity = 1;
+    for (let node = element; node; node = node.parentElement) opacity *= Number(getComputedStyle(node).opacity);
+    if (style.visibility === 'hidden' || opacity < 1) continue;
+    const back = surface(element);
+    const [a, b] = [luminance(over(parse(style.color), back)), luminance(back)];
+    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    const size = parseFloat(style.fontSize);
+    const large = size >= 24 || (size >= 18.66 && Number(style.fontWeight) >= 700);
+    if (size < 11 || ratio < (large ? 3 : 4.5)) {
+      failures.add(`${element.tagName.toLowerCase()}.${element.className} ${size}px ${ratio.toFixed(2)}`);
+    }
+  }
+  return Array.from(failures);
+}"""
+
+
+def assert_readable(page, state):
+    low = page.evaluate(LOW_CONTRAST)
+    assert low == [], (state, low)
+
+
 def assert_touch_targets(page, state):
     small = page.evaluate(SMALL_TARGETS)
     assert small == [], (state, small)
     assert not page.evaluate("document.documentElement.scrollWidth > innerWidth"), state
+    assert_readable(page, state)
 
 
 def check_phone_layout(browser, url, output):
@@ -531,9 +587,13 @@ def check_phone_layout(browser, url, output):
     expect(page.locator("#retrieval")).to_be_focused()
     page.locator("#config-close").click()
 
+    # Sending a question closes an open panel, so the answer is not far down the page.
     page.locator("#mode-search").click()
+    toggle.click()
+    expect(card).to_be_visible()
     ask(page, "RAG 如何让回答更可靠？")
     expect(page.locator(".chat-turn .source-card").first).to_be_visible()
+    expect(card).to_be_hidden()
     page.locator(".trace-details summary").click()
     assert_touch_targets(page, "answer")
     page.locator(".source-open-document").first.click()
@@ -572,6 +632,7 @@ def check_settings_as_visitor(browser, url, output):
     expect(page.locator("#settings-retrieval")).to_have_text("关键词检索")
     expect(page.locator("#settings-status-notice")).to_contain_text("没有配置服务器模型")
     assert page.locator('#view-settings input[type="password"]').count() == 0
+    assert_readable(page, "settings as visitor")
     if output:
         page.screenshot(path=str(output / "settings-visitor-1280.png"), full_page=True)
     watch.assert_clean()
@@ -619,6 +680,10 @@ def check_settings_by_account(browser, url, output):
     expect(setup.locator("#settings-key")).to_contain_text("尚未配置 DEEPSEEK_API_KEY")
     page.locator("#server-embedding-setup summary").click()
     expect(page.locator("#server-embedding-setup pre").first).to_contain_text("EMBEDDING_PROVIDER")
+    assert_readable(page, "settings as admin")
+    page.locator('.nav-item[data-view="library"]').click()
+    expect(page.locator(".library-table")).to_be_visible()
+    assert_readable(page, "library as admin")
     assert page.locator('#view-settings input[type="password"]').count() == 0
     watch.assert_clean(allowed_statuses=[401])
     page.close()
@@ -684,6 +749,8 @@ def main():
                     "composer-summary-opens-panel",
                     "phone-setup-reachable-from-the-top",
                     "phone-touch-targets-40px",
+                    "phone-panel-closes-on-send",
+                    "text-contrast-aa-and-minimum-size",
                     "no-console-errors-or-csp-violations",
                     "1280px",
                     "390px",
