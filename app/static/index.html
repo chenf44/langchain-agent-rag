@@ -103,8 +103,11 @@
       <main id="main-content" tabindex="-1">
         <section id="view-workspace" class="view" aria-label="问答工作台">
           <div class="workspace-status">
-            <div class="model-status" id="model-status"><span class="status-dot" aria-hidden="true"></span><div><strong id="model-status-title">正在读取配置</strong><span id="model-status-detail">模型连接尚未检查</span></div></div>
+            <div class="model-status" id="model-status"><span class="status-dot" aria-hidden="true"></span><div><span class="status-prefix">回答模型：</span><strong id="model-status-title">正在读取配置</strong><span id="model-status-detail">模型连接尚未检查</span></div></div>
+            <!-- One-column layouts only: the configuration panel opens right below this row. -->
+            <button type="button" class="button button-secondary button-small config-toggle" id="config-toggle" aria-controls="workspace-config" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span id="config-toggle-label">更改</span></button>
           </div>
+          <div class="config-slot" id="config-slot"></div>
           <div class="notice status-notice" id="status-notice" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><p id="status-notice-text"></p><button type="button" class="text-button" id="status-notice-action">查看设置<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button></div>
 
           <div class="workspace-grid">
@@ -148,7 +151,7 @@
 
             <aside class="workspace-aside" aria-label="工作台配置与知识库">
               <section class="config-card" id="workspace-config" aria-labelledby="config-heading">
-                <div class="card-heading"><h2 id="config-heading"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>工作台配置</h2><span class="subtle-tag">仅本次会话</span></div>
+                <div class="card-heading"><h2 id="config-heading"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>工作台配置</h2><span class="subtle-tag">仅本次会话</span><button type="button" class="button button-secondary button-small config-close" id="config-close">完成</button></div>
                 <div class="config-group answer-model-field">
                   <label class="config-label" for="answer-model">回答模型</label>
                   <div class="select-wrap"><select id="answer-model" aria-describedby="answer-model-help"><option value="">正在读取…</option></select><svg class="icon" aria-hidden="true"><use href="#i-chevron-down"/></svg></div>

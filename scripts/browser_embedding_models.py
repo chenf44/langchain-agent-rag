@@ -27,6 +27,7 @@ from scripts.browser_answer_models import (
     FakeProviders,
     Watch,
     ask,
+    open_config,
     open_with_stub,
     option_values,
     serve,
@@ -352,7 +353,7 @@ def check_guest_instance(browser, url, embeddings, providers, output):
     )
     mobile_watch = Watch(mobile)
     mobile.goto(url, wait_until="networkidle")
-    mobile.locator("#embedding-model").scroll_into_view_if_needed()
+    open_config(mobile)
     assert not mobile.evaluate("document.documentElement.scrollWidth > innerWidth")
     shot(mobile, output, "embedding-none-390.png")
     mobile.locator("#embedding-model").select_option(SMALL)

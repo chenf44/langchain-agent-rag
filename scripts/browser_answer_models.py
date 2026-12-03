@@ -430,7 +430,8 @@ def check_guest_instance(browser, url, providers, output):
     )
     mobile_watch = Watch(mobile)
     mobile.goto(url, wait_until="networkidle")
-    mobile.locator("#visitor-api-key").scroll_into_view_if_needed()
+    # On a phone the panel opens from the top of the workbench.
+    open_config(mobile)
     expect(mobile.locator("#visitor-key-form")).to_be_visible()
     mobile.locator("#visitor-api-key").fill(VISITOR_KEY)
     assert not mobile.evaluate("document.documentElement.scrollWidth > innerWidth")
@@ -553,6 +554,14 @@ def open_with_stub(browser, url, features="['shader-f16']", width=1280, height=9
 def ask(page, question):
     page.locator("#question").fill(question)
     page.locator("#send-button").click()
+
+
+def open_config(page):
+    """One-column layouts keep the configuration panel closed until it is asked for."""
+    toggle = page.locator("#config-toggle")
+    if toggle.is_visible() and toggle.get_attribute("aria-expanded") == "false":
+        toggle.click()
+    expect(page.locator("#workspace-config")).to_be_visible()
 
 
 def warning(turn, fragment):
@@ -731,7 +740,7 @@ def check_browser_model(browser, url, output):
     page, watch, _ = open_with_stub(
         browser, url, width=390, height=844, is_mobile=True, has_touch=True
     )
-    page.locator("#browser-model-load").scroll_into_view_if_needed()
+    open_config(page)
     page.locator("#browser-model-load").click()
     expect(page.locator("#browser-model-status")).to_contain_text("已就绪")
     page.locator("#mode-rag").click()

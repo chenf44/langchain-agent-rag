@@ -1103,3 +1103,43 @@ h5.md-heading { font-size: 1.05em; }
   .config-card { padding: 18px 16px 4px; }
   .field-help, .hint-details { font-size: 13px; }
 }
+
+/* ---------- One-column layouts: set-up within reach, comfortable touch targets ---------- */
+.status-prefix { color: #66735e; font-size: 12px; }
+.config-toggle, .config-close { display: none; }
+@media (max-width: 920px) {
+  .workspace-status { align-items: flex-start; }
+  .config-toggle, .config-close { display: inline-flex; flex: 0 0 auto; min-height: 40px; }
+  .config-card.is-collapsed { display: none; }
+  .config-slot > .config-card { margin-bottom: 16px; }
+  .config-card .card-heading { justify-content: flex-start; }
+  .config-card .card-heading .subtle-tag { margin-right: auto; }
+  .workspace-aside { display: block; }
+}
+@media (max-width: 680px) {
+  .sample-card, .sidebar-footer { display: none; }
+  .model-status { align-items: flex-start; }
+  .model-status .status-dot { margin-top: 7px; transform: none; }
+  .brand { min-height: 40px; }
+  input[type="range"] { height: 40px; margin: 0; }
+  .topbar .button, .button, .button-small, .send-button, .composer-summary, .mode-tabs button { min-height: 40px; }
+  .icon-button, .new-chat-button, .dialog-close, .document-actions .icon-button, .library-filters > .icon-button, .toast > .icon-button { width: 40px; height: 40px; }
+  .text-button, .preview-document, .document-title, .radio-label, .scope-document, .user-logout { min-height: 40px; }
+  .text-button { padding: 0 2px; }
+  .hint-details > summary { min-height: 40px; align-items: center; padding: 0; }
+  .hint-details > summary::before { margin-top: 0; }
+  .config-group > .config-details > summary { min-height: 44px; padding: 0; }
+  .config-group > .config-details { margin-top: 10px; }
+  .visitor-key-form .hint-details, .browser-model-panel .hint-details { margin-top: -8px; }
+  .scope-mode { gap: 8px 20px; }
+  .knowledge-preview { gap: 2px; }
+  .knowledge-manage { margin-top: 6px; }
+  .mode-tabs button { padding: 7px 10px; }
+  .chat-card-header { padding: 10px 12px; }
+  .conversation-scroll { min-height: 200px; max-height: 68vh; max-height: 68dvh; }
+  .composer textarea { min-height: 56px; scroll-margin-bottom: 76px; }
+  .chat-fineprint { margin: 8px 12px 12px; }
+  .source-card summary, .trace-details summary { min-height: 44px; }
+  .request-error-actions { gap: 4px 16px; }
+  .dialog-footer .button, .dialog-dropzone .button { min-height: 40px; }
+}

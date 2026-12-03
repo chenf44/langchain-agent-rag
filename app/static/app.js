@@ -18,7 +18,7 @@
     statusRequest: 0, documentsRequest: 0,
     mode: 'search', modeTouched: false, defaultModeChosen: false, retrieval: 'bm25', retrievalTouched: false,
     scope: 'all', selectedDocuments: new Set(), enabledTools: new Set(), knownTools: new Set(),
-    turns: [], nextTurnId: 1, inFlight: null,
+    turns: [], nextTurnId: 1, inFlight: null, configOpen: false,
     uploads: [], nextUploadId: 1, uploadRunning: false, seedBusy: false,
     previewRequest: 0, previewController: null,
     confirmAction: null, confirmBusy: false,
@@ -1121,8 +1121,29 @@
     assign('composer-summary-label', `${retrievalLabels[state.retrieval]} · ${scope}`);
     byId('composer-summary').setAttribute('aria-label', `检索设置：${retrievalLabels[state.retrieval]}，${scope}，返回 ${byId('top-k').value} 个片段。打开工作台配置`);
   }
+  // ---- One-column layouts: the configuration panel opens from the top of the workbench ----
+  // Below the conversation it would be a long scroll away from a first-time visitor who has
+  // to choose a model or enter a key. So in a one-column layout the panel moves under the
+  // status row (in the document too, which keeps the focus order right) and stays closed
+  // until asked for; on wide screens it is the right-hand column and always open.
+  const compactLayout = window.matchMedia('(max-width: 920px)');
+  function placeConfig() {
+    const card = byId('workspace-config');
+    const compact = compactLayout.matches;
+    const home = compact ? byId('config-slot') : $('.workspace-aside');
+    if (card.parentElement !== home) home.prepend(card);
+    card.classList.toggle('is-collapsed', compact && !state.configOpen);
+    byId('config-toggle').setAttribute('aria-expanded', String(state.configOpen));
+    assign('config-toggle-label', state.configOpen ? '收起' : '更改');
+    fitChatCard();
+  }
+  function setConfigOpen(open) {
+    state.configOpen = open;
+    placeConfig();
+  }
   // Brings a control of the configuration panel into view and focuses it.
   function revealConfig(control) {
+    if (compactLayout.matches && !state.configOpen) setConfigOpen(true);
     control.scrollIntoView({ block: 'center', behavior: reducedMotion.matches ? 'instant' : 'smooth' });
     control.focus({ preventScroll: true });
   }
@@ -2364,6 +2385,12 @@
       hideComposerError();
     }));
     byId('composer-summary').addEventListener('click', () => revealConfig(byId('retrieval')));
+    byId('config-toggle').addEventListener('click', () => setConfigOpen(!state.configOpen));
+    byId('config-close').addEventListener('click', () => {
+      setConfigOpen(false);
+      byId('config-toggle').focus();
+    });
+    compactLayout.addEventListener('change', placeConfig);
     $$('[data-prompt]').forEach(prompt => prompt.addEventListener('click', () => fillQuestion(prompt.dataset.prompt)));
     byId('chat-form').addEventListener('submit', event => { event.preventDefault(); submitQuestion(); });
     byId('question').addEventListener('input', () => { hideComposerError(); resizeQuestion(); updateComposer(); });
@@ -2436,6 +2463,7 @@
   }
 
   bindEvents();
+  placeConfig();
   showView(window.location.hash.slice(1), { updateHash: false, focus: false });
   renderAnswerModel();
   renderMode();
