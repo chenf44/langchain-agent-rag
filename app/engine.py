@@ -29,7 +29,8 @@ from app.answer_models import (
     visitor_failure_kind,
 )
 from app.config import Settings
-from app.retrieval import Retriever
+from app.embedding_models import EmbeddingChoice
+from app.retrieval import Retriever, resolve_embedding
 from app.schemas import ChatRequest, ChatResponse, Source, Step, VisitorKey
 from app.store import KnowledgeStore
 
@@ -306,6 +307,7 @@ def make_tools(
     settings: Settings,
     request: ChatRequest,
     evidence: RunEvidence,
+    embedding: EmbeddingChoice | None = None,
 ):
     @tool
     async def search_knowledge(query: Annotated[str, Field(min_length=1, max_length=2000)]) -> str:
@@ -318,6 +320,7 @@ def make_tools(
             mode=request.retrieval,
             top_k=request.top_k,
             document_ids=request.document_ids,
+            embedding=embedding,
         )
         sources = evidence.register(results)
         evidence.record("search_knowledge", "检索知识库", query, start, len(sources))
@@ -410,6 +413,8 @@ class ChatEngine:
 
     async def _answer(self, request: ChatRequest, failures: list[BaseException]) -> ChatResponse:
         start = time.perf_counter()
+        # Resolved once; every search of this request, in any mode, uses this embedder.
+        embedding = resolve_embedding(self.settings, request.visitor_embedding, request.retrieval)
         generates = request.mode in {"rag", "agent"}  # search and retrieve call no chat model
         visitor = request.visitor_key if generates else None
         if generates and visitor is None and not self.settings.model_configured:
@@ -439,6 +444,7 @@ class ChatEngine:
                 mode=request.retrieval,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
+                embedding=embedding,
             )
             sources = evidence.register(chunks)
             evidence.record(
@@ -459,6 +465,8 @@ class ChatEngine:
             if request.retrieval != "bm25":
                 evidence.warnings.append(
                     "未调用对话模型；本轮向量检索使用了已配置的 Embedding 服务。"
+                    if embedding is None
+                    else f"未调用对话模型；本轮向量检索用你的 {embedding.label} Key 调用了 {embedding.model}。"
                 )
         elif request.mode == "retrieve":
             # The rag retrieval step on its own: same scope, numbering and trace. The
@@ -469,6 +477,7 @@ class ChatEngine:
                 mode=request.retrieval,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
+                embedding=embedding,
             )
             sources = evidence.register(chunks)
             evidence.record(
@@ -516,6 +525,7 @@ class ChatEngine:
                 mode=request.retrieval,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
+                embedding=embedding,
             )
             sources = evidence.register(chunks)
             evidence.record("search_knowledge", "检索知识库", query, retrieval_start, len(sources))
@@ -543,7 +553,9 @@ class ChatEngine:
             model = chat_model()
             agent = create_agent(
                 model=model,
-                tools=make_tools(self.store, self.retriever, self.settings, request, evidence),
+                tools=make_tools(
+                    self.store, self.retriever, self.settings, request, evidence, embedding
+                ),
                 middleware=[
                     ToolCallLimitMiddleware(
                         run_limit=self.settings.max_tool_calls, exit_behavior="error"

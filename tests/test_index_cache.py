@@ -217,12 +217,13 @@ def test_document_deleted_during_a_search_does_not_break_it(library, vector_sett
 
         # The in-flight search still holds the matrix it started with, like the old code
         # that loaded every chunk up front: rows and chunks stay aligned.
-        used, rows = retriever._rows(before, chunks, None)
+        index = retriever._index()
+        used, rows = retriever._rows(index, before, chunks, None)
         assert len(used) == len(rows) == len(chunks)
 
         # Without that matrix, the deleted chunk's vector is gone: it is skipped, not a KeyError.
-        retriever._matrix = None
-        used, rows = retriever._rows(before, chunks, None)
+        index.matrix = None
+        used, rows = retriever._rows(index, before, chunks, None)
         assert fruit["id"] not in {chunk["document_id"] for chunk in used}
         assert len(used) == len(rows) == len(chunks) - 1
 

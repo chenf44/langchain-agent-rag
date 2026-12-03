@@ -436,6 +436,12 @@ class KnowledgeStore:
                 "chunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
             }
 
+    def text_characters(self) -> int:
+        """Characters of chunk text in the library: what embedding all of it would send."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(LENGTH(text)), 0) FROM chunks").fetchone()
+        return int(row[0])
+
     def index_version(self) -> int:
         """Changes whenever any chunk is added, removed or replaced, in any process."""
         with self.connect() as conn:

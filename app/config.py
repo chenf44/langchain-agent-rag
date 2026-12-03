@@ -100,6 +100,12 @@ class Settings(BaseSettings):
         "https://huggingface.co https://*.huggingface.co https://*.hf.co "
         "https://raw.githubusercontent.com"
     )
+    # Let a visitor pick an OpenAI embedding model and pay for it with their own key, which
+    # enables vector and hybrid retrieval for their requests. The first such search sends
+    # every chunk in the selected scope to OpenAI and caches the vectors here. Unset, it
+    # follows ALLOW_VISITOR_KEYS, so an instance that already refuses visitor keys stays
+    # closed; set it to turn this on or off by itself.
+    allow_visitor_embeddings: bool | None = None
 
     @field_validator("data_dir", "sample_dir")
     @classmethod
@@ -178,6 +184,12 @@ class Settings(BaseSettings):
     @property
     def retrieval_modes(self) -> list[str]:
         return ["bm25"] if self.embedding_provider == "none" else ["bm25", "vector", "hybrid"]
+
+    @property
+    def visitor_embeddings_allowed(self) -> bool:
+        if self.allow_visitor_embeddings is None:
+            return self.allow_visitor_keys
+        return self.allow_visitor_embeddings
 
     @property
     def embedding_fingerprint(self) -> str:

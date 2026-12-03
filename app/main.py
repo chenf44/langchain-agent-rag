@@ -42,6 +42,7 @@ from app.answer_models import (
 )
 from app.auth import AuthStore, LoginThrottle, User
 from app.config import Settings
+from app.embedding_models import embedding_status
 from app.engine import ChatEngine, ModelNotConfigured, ModelServiceError
 from app.ingest import DocumentError, parse_document
 from app.retrieval import RetrievalError, Retriever
@@ -319,6 +320,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "limits": {"upload_mb": settings.max_upload_mb, "top_k": 8},
             "visitor_keys": visitor_key_status(settings),
             "browser_model": browser_model_status(settings),
+            "embedding_models": embedding_status(settings, store.text_characters()),
             "notice": (
                 f"{settings.provider_label} 密钥已在服务端配置；尚未验证连接或余额。模型调用会发送问题、对话和选中的资料片段。"
                 if settings.model_configured
@@ -401,10 +403,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     status_code=400,
                     detail=f"浏览器模型的上下文很小，问题请控制在 {BROWSER_MAX_QUESTION_CHARS} 个字符以内",
                 )
-        if body.retrieval not in settings.retrieval_modes:
-            raise HTTPException(
-                status_code=400, detail="当前未配置该检索方式，请选择 BM25 或配置 Embedding"
-            )
         if app.state.chat_semaphore.locked():
             raise HTTPException(status_code=429, detail="并发问答已达上限，请等待当前请求完成")
         started = time.perf_counter()

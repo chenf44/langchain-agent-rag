@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
+from app.embedding_models import VISITOR_EMBEDDING_PROVIDERS
+
 TOOL_INFO = [
     {
         "name": "search_knowledge",
@@ -55,6 +57,38 @@ class VisitorKey(BaseModel):
         return value
 
 
+class VisitorEmbedding(BaseModel):
+    """A visitor's own embedding key and model for one request; never stored or echoed.
+
+    Provider and model must be a row of VISITOR_EMBEDDING_PROVIDERS. Unknown fields are
+    rejected, so there is no way to supply a base URL, dimensions or any other option.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(max_length=32)
+    model: str = Field(max_length=64)
+    api_key: SecretStr
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, value: str) -> str:
+        if value not in VISITOR_EMBEDDING_PROVIDERS:
+            raise ValueError("未知的向量模型服务商")
+        return value
+
+    @field_validator("api_key")
+    @classmethod
+    def validate_key(cls, value: SecretStr) -> SecretStr:
+        return VisitorKey.validate_key(value)
+
+    @model_validator(mode="after")
+    def validate_model(self) -> "VisitorEmbedding":
+        if self.model not in VISITOR_EMBEDDING_PROVIDERS[self.provider].models:
+            raise ValueError("未知的向量模型")
+        return self
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     # "retrieve" is rag without the generation step: the browser model writes the answer.
@@ -66,6 +100,8 @@ class ChatRequest(BaseModel):
     history: list[HistoryMessage] = Field(default_factory=list, max_length=12)
     # Optional alternative to the server's model key for rag/agent; ignored otherwise.
     visitor_key: VisitorKey | None = None
+    # Optional embedder for vector/hybrid retrieval in any mode; unused with bm25.
+    visitor_embedding: VisitorEmbedding | None = None
 
     @field_validator("message")
     @classmethod
