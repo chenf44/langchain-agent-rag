@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.ingest import DocumentError, ParsedDocument
+from app.ingest import DocumentError, ParsedDocument, search_text
 from app.tokenize import TERMS_VERSION, chunk_terms
 
 # SQLite's default limit on bound parameters is 32766; stay far below it per query.
@@ -52,6 +52,7 @@ class KnowledgeStore:
                     text TEXT NOT NULL,
                     page INTEGER,
                     terms TEXT,
+                    section TEXT NOT NULL DEFAULT '',
                     UNIQUE(document_id, position)
                 );
                 CREATE TABLE IF NOT EXISTS meta (
@@ -75,8 +76,13 @@ class KnowledgeStore:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {ddl}")
             # Term counts are filled lazily for chunks imported before they were stored.
-            if "terms" not in {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}:
+            chunk_columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}
+            if "terms" not in chunk_columns:
                 conn.execute("ALTER TABLE chunks ADD COLUMN terms TEXT")
+            # Heading path kept apart from the verbatim text; empty for older chunks,
+            # whose text may still contain the path inline.
+            if "section" not in chunk_columns:
+                conn.execute("ALTER TABLE chunks ADD COLUMN section TEXT NOT NULL DEFAULT ''")
             stored = conn.execute("SELECT value FROM meta WHERE key='terms_version'").fetchone()
             if stored is None or stored[0] != str(TERMS_VERSION):
                 conn.execute("UPDATE chunks SET terms=NULL")
@@ -136,7 +142,12 @@ class KnowledgeStore:
         # Tokenize before taking the write lock; this is the expensive part of BM25 indexing.
         terms = [
             json.dumps(
-                chunk_terms(document.title, document.name, chunk["text"]), ensure_ascii=False
+                chunk_terms(
+                    document.title,
+                    document.name,
+                    search_text(chunk.get("section", ""), chunk["text"]),
+                ),
+                ensure_ascii=False,
             )
             for chunk in document.chunks
         ]
@@ -171,7 +182,8 @@ class KnowledgeStore:
                 ),
             )
             conn.executemany(
-                "INSERT INTO chunks(id, document_id, position, text, page, terms) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO chunks(id, document_id, position, text, page, terms, section)"
+                " VALUES (?,?,?,?,?,?,?)",
                 [
                     (
                         uuid.uuid4().hex,
@@ -180,6 +192,7 @@ class KnowledgeStore:
                         chunk["text"],
                         chunk["page"],
                         term,
+                        chunk.get("section", ""),
                     )
                     for chunk, term in zip(document.chunks, terms, strict=True)
                 ],
@@ -234,7 +247,8 @@ class KnowledgeStore:
                 raise DocumentError("已达到本地知识库容量限制，请删除不再需要的资料后重试")
             conn.execute("DELETE FROM chunks WHERE document_id=?", (document_id,))
             conn.executemany(
-                "INSERT INTO chunks(id, document_id, position, text, page, terms) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO chunks(id, document_id, position, text, page, terms, section)"
+                " VALUES (?,?,?,?,?,?,?)",
                 [
                     (
                         uuid.uuid4().hex,
@@ -243,9 +257,14 @@ class KnowledgeStore:
                         chunk["text"],
                         chunk["page"],
                         json.dumps(
-                            chunk_terms(owner["title"], owner["name"], chunk["text"]),
+                            chunk_terms(
+                                owner["title"],
+                                owner["name"],
+                                search_text(chunk.get("section", ""), chunk["text"]),
+                            ),
                             ensure_ascii=False,
                         ),
+                        chunk.get("section", ""),
                     )
                     for chunk in chunks
                 ],
@@ -266,7 +285,7 @@ class KnowledgeStore:
         with self.connect() as conn:
             rows = conn.execute(
                 f"""SELECT c.id, c.document_id, c.position AS 'index', c.text, c.page,
-                    d.name, d.title FROM chunks c JOIN documents d ON d.id=c.document_id
+                    c.section, d.name, d.title FROM chunks c JOIN documents d ON d.id=c.document_id
                     {where} ORDER BY d.created_at, c.position""",
                 params,
             ).fetchall()
@@ -307,7 +326,7 @@ class KnowledgeStore:
         with self.connect() as conn:
             rows = conn.execute(
                 """SELECT c.id, c.document_id, c.position AS 'index', c.text, c.page,
-                    d.name, d.title, c.terms FROM chunks c JOIN documents d ON d.id=c.document_id
+                    c.section, d.name, d.title, c.terms FROM chunks c JOIN documents d ON d.id=c.document_id
                     ORDER BY d.created_at, c.position"""
             ).fetchall()
         result, backfill = [], []
@@ -315,7 +334,9 @@ class KnowledgeStore:
             chunk = dict(row)
             raw = chunk.pop("terms")
             if raw is None:
-                terms = chunk_terms(chunk["title"], chunk["name"], chunk["text"])
+                terms = chunk_terms(
+                    chunk["title"], chunk["name"], search_text(chunk["section"], chunk["text"])
+                )
                 backfill.append((json.dumps(terms, ensure_ascii=False), chunk["id"]))
             else:
                 terms = json.loads(raw)

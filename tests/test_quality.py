@@ -1,5 +1,10 @@
 """Quality improvements: YAML metadata, structure-aware chunking, reranking."""
 
+import sys
+import types
+
+import pytest
+
 from app.config import PROJECT_ROOT, Settings
 from app.ingest import (
     chunk_markdown,
@@ -64,8 +69,8 @@ def test_sections_stay_whole_and_heading_anchored(tmp_path):
     settings = make_settings(tmp_path, chunk_size=200, chunk_overlap=20)
     text = "# Doc\n\nIntro.\n\n## Section A\n\nA body here.\n\n## Section B\n\nB body here."
     chunks = chunk_markdown(text, settings)
-    assert any(c.strip().startswith("## Section B") for c in chunks)
-    assert any(c.strip().startswith("## Section A") for c in chunks)
+    assert any(piece.startswith("## Section B") for _, piece in chunks)
+    assert any(piece.startswith("## Section A") for _, piece in chunks)
 
 
 def test_oversized_section_splits_with_heading_context(tmp_path):
@@ -73,16 +78,20 @@ def test_oversized_section_splits_with_heading_context(tmp_path):
     text = "## Big Section\n\n" + ("filler content sentence. " * 20)
     chunks = chunk_markdown(text, settings)
     assert len(chunks) > 1
-    # First piece starts with the heading; later pieces carry the heading path.
-    assert chunks[0].startswith("## Big Section")
-    assert all("Big Section" in c for c in chunks)
+    # First piece starts with the heading; later pieces carry the path as context only.
+    assert chunks[0] == ("", chunks[0][1]) and chunks[0][1].startswith("## Big Section")
+    for section, piece in chunks[1:]:
+        assert section == "Big Section"
+        assert "Big Section" not in piece  # no synthetic text inside the quoted evidence
+        assert piece in text
+        assert len(section) + 2 + len(piece) <= settings.chunk_size
 
 
 def test_small_section_is_verbatim(tmp_path):
     settings = make_settings(tmp_path, chunk_size=500)
     text = "# 原文保真\n合同索引保留 [S42]。"
     chunks = chunk_markdown(text, settings)
-    assert chunks[0] == text  # no reformatting when it fits
+    assert chunks[0] == ("", text)  # no reformatting when it fits
 
 
 # ---- reconstruct + reindex -------------------------------------------
@@ -163,11 +172,22 @@ def test_cross_encoder_reranker_reorders(tmp_path, monkeypatch):
         def predict(self, pairs):
             return [0.1, 0.9]  # second candidate is more relevant
 
-    monkeypatch.setattr("sentence_transformers.CrossEncoder", FakeCrossEncoder)
+    # A stand-in module, so the test runs whether or not the optional extra is installed.
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.CrossEncoder = FakeCrossEncoder
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
     reranker = CrossEncoderReranker("fake-model")
     candidates = [{"id": "low", "text": "a"}, {"id": "high", "text": "b"}]
     result = reranker.rerank("q", candidates, 2)
     assert result[0]["id"] == "high"
+    assert reranker._model.model_name == "fake-model"
+
+
+def test_cross_encoder_without_the_extra_explains_how_to_install(monkeypatch):
+    # None in sys.modules makes `import sentence_transformers` raise ImportError.
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+    with pytest.raises(RuntimeError, match="sentence-transformers"):
+        CrossEncoderReranker("fake-model").rerank("q", [{"id": "a", "text": "a"}], 1)
 
 
 def test_create_reranker_selects_provider(tmp_path):

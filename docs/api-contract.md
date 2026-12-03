@@ -52,7 +52,7 @@ Returns `{ "deleted": true }`. Frontend must confirm first. Delete by id, not pa
 
 ## GET /api/documents/{id}
 
-Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`, `document_id`, `index` (0-based), `text`, and `page` (1-based or null). Render text safely.
+Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`, `document_id`, `index` (0-based), `text`, `page` (1-based or null) and `section`. `text` is always a verbatim excerpt; `section` is the heading path for later pieces of a long Markdown section (empty otherwise) and is context, not quoted text. Render text safely.
 
 ## POST /api/chat
 
@@ -78,7 +78,7 @@ Response:
   "mode":"agent",
   "model":"gpt-6.1-terra",
   "sources":[
-    {"id":"S1","chunk_id":"hex-id","document_id":"hex-id","name":"02-agentic-rag.md","title":"Agent 与工具调用","chunk_index":0,"page":null,"text":"原文片段...","score":0.73,"cited":true}
+    {"id":"S1","chunk_id":"hex-id","document_id":"hex-id","name":"02-agentic-rag.md","title":"Agent 与工具调用","chunk_index":0,"page":null,"section":"","text":"原文片段...","score":0.73,"cited":true}
   ],
   "steps":[
     {"name":"search_knowledge","label":"检索知识库","detail":"Agentic RAG","duration_ms":12,"count":4}

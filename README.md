@@ -174,7 +174,8 @@ DEFAULT_RETRIEVAL=hybrid
 - 同名但内容不同会作为不同文档保存，不会默默覆盖旧资料。请在资料库确认版本并删除不再使用的文档。
 - 默认按字符分块 850、重叠 120，可配置；更改分块设置不会自动重切已有文档，需删除并重新导入。
 - 默认按 **Markdown 标题结构**分块，小节整体保留、超大节拆分并带上标题上下文；纯文本/PDF 仍按段落递归分块。分块尺寸可配置。
-- Markdown 的 **YAML front matter**（如 `subtopic`、`domain`、`exam_weight`、`objective`）会解析为结构化元数据，**不混入正文片段**，可用于筛选和展示。
+- Markdown 的 **YAML front matter**（如 `subtopic`、`domain`、`exam_weight`、`objective`）用标准 YAML 安全解析为结构化元数据（嵌套、列表、日期、布尔都保留原意），**不混入正文片段**。不允许 YAML 别名；不是合法键值映射的块会原样保留为正文。
+- 代码块里的 `#` 不会被当成标题。长章节切开后，后续片段的标题路径单独存为 `section`（检索时使用、引用时标注为“所在章节”），引用原文始终是文档里的真实文字。
 - 若不想每次启动补齐演示资料，将 `SEED_SAMPLES=false`；网页“导入示例资料”可手动恢复。
 - 旧版本导入的文档可用 `uv run python -m scripts.reindex` 重建索引，补上元数据和结构化分块（`--force` 重建全部）。
 

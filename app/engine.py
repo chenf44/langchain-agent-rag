@@ -184,6 +184,7 @@ class RunEvidence:
                     title=chunk["title"],
                     chunk_index=chunk["index"],
                     page=chunk.get("page"),
+                    section=chunk.get("section") or "",
                     text=chunk["text"],
                     score=chunk.get("score"),
                 )
@@ -221,6 +222,7 @@ def evidence_json(sources: list[Source]) -> str:
                     "title": source.title,
                     "name": source.name,
                     "page": source.page,
+                    "section": source.section,
                     "text": source.text,
                 }
                 for source in sources

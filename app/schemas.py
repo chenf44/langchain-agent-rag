@@ -81,6 +81,8 @@ class Source(BaseModel):
     title: str
     chunk_index: int
     page: int | None = None
+    # Heading path of a continuation chunk; context only, not part of the quoted text.
+    section: str = ""
     text: str
     score: float | None = None
     cited: bool = False

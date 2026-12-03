@@ -1231,3 +1231,4 @@ code { font-size: .95em; color: #7e9960; padding: 1px 4px; border-radius: 4px; b
   .topbar .user-menu .user-avatar { display: flex; }
   .login-card { padding: 28px 22px 22px; }
 }
+.source-section { margin: 0 0 8px; color: var(--muted); font-size: 11px; }

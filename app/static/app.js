@@ -1039,7 +1039,10 @@
     metadata.append(node('span', '', text(source.name)), node('span', '', `片段 ${Math.floor(nonnegative(source.chunk_index)) + 1}`));
     if (source.page !== null && source.page !== undefined) metadata.append(node('span', '', `第 ${source.page} 页`));
     if (typeof source.score === 'number' && Number.isFinite(source.score)) metadata.append(node('span', '', `检索分数 ${source.score.toFixed(3)}`));
-    body.append(metadata, node('blockquote', 'source-excerpt', text(source.text, '服务器未返回原文。')));
+    body.append(metadata);
+    // The heading path is context the server adds, so it is labelled and kept out of the quote.
+    if (text(source.section)) body.append(node('p', 'source-section', `所在章节：${text(source.section)}`));
+    body.append(node('blockquote', 'source-excerpt', text(source.text, '服务器未返回原文。')));
     if (typeof source.document_id === 'string') body.append(button('阅读整篇文档', 'text-button source-open-document', () => openPreview(source.document_id, text(source.chunk_id)), 'book'));
     card.append(summary, body);
     return card;
@@ -1084,7 +1087,7 @@
       let highlight;
       result.chunks.forEach((chunk, index) => {
         const section = node('section', 'preview-chunk');
-        const label = `片段 ${Math.floor(nonnegative(chunk.index, index)) + 1}${chunk.page !== null && chunk.page !== undefined ? ` · 第 ${chunk.page} 页` : ''}`;
+        const label = `片段 ${Math.floor(nonnegative(chunk.index, index)) + 1}${chunk.page !== null && chunk.page !== undefined ? ` · 第 ${chunk.page} 页` : ''}${text(chunk.section) ? ` · ${text(chunk.section)}` : ''}`;
         section.append(node('h3', 'preview-chunk-heading', label), node('div', 'preview-chunk-text', text(chunk.text)));
         if (highlightChunkId && chunk.id === highlightChunkId) {
           section.classList.add('is-highlighted');

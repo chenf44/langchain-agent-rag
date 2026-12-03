@@ -20,6 +20,7 @@ import numpy as np
 from langchain_core.embeddings import Embeddings
 
 from app.config import Settings
+from app.ingest import search_text
 from app.rerank import create_reranker
 from app.store import KnowledgeStore
 from app.tokenize import chunk_terms, tokenize
@@ -62,7 +63,9 @@ def bm25_rank(query: str, chunks: list[dict]) -> list[tuple[dict, float]]:
     """Rank chunks by tokenizing them now. Reference implementation for tests and tools."""
     entries = []
     for chunk in chunks:
-        counts = chunk_terms(chunk["title"], chunk["name"], chunk["text"])
+        counts = chunk_terms(
+            chunk["title"], chunk["name"], search_text(chunk.get("section", ""), chunk["text"])
+        )
         entries.append((chunk, counts, sum(counts.values())))
     return _bm25(query, entries)
 
@@ -201,7 +204,10 @@ class Retriever:
             missing = [chunk for chunk in missing if chunk["id"] not in self._vectors]
             for start in range(0, len(missing), 32):
                 batch = missing[start : start + 32]
-                values = await self.embeddings.aembed_documents([chunk["text"] for chunk in batch])
+                # Embed the heading path with the text, as BM25 does; citations show text only.
+                values = await self.embeddings.aembed_documents(
+                    [search_text(chunk.get("section", ""), chunk["text"]) for chunk in batch]
+                )
                 expected = dimensions or (len(values[0]) if values else None)
                 if len(values) != len(batch) or not all(
                     valid_vector(value, expected) for value in values

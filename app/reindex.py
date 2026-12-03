@@ -50,7 +50,10 @@ def reindex_document(
         pieces = chunk_plain(body, settings) if body.strip() else []
     if not pieces:
         raise DocumentError("重建索引未得到任何文本片段")
-    chunks = [{"index": i, "text": text, "page": None} for i, text in enumerate(pieces)]
+    chunks = [
+        {"index": i, "text": text, "page": None, "section": section}
+        for i, (section, text) in enumerate(pieces)
+    ]
     count = store.replace_index(document_id, metadata, content, chunks)
     return {"id": document_id, "name": raw["name"], "metadata": metadata, "chunks": count}
 
