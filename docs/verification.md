@@ -62,7 +62,7 @@
 | **cross-encoder 重排** | 中文查英文文档：`记忆…` 对《Memory for Context Retention》打 0.49、对《Knowledge Graphs》打 0.0；端到端检索后**前 3 名均为目标文档**（改前 Knowledge Graphs 排第一） |
 
 - 重排用 `BAAI/bge-reranker-v2-m3`（多语言 cross-encoder），本地推理、离线可用。
-- 旧文档通过 `scripts/reindex.py` 原地重建索引，补齐元数据与结构化分块。
+- 旧文档通过 `scripts/reindex.py` 原地重建索引，补齐元数据与结构化分块。重建现在只写入有差异的部分（保留未变片段的 ID 与向量）、保留 PDF 页码、先做经过校验的整库备份再在一个事务里写入，并把拼接得到的文本标为 `reconstructed`；由 `tests/test_reindex.py` 覆盖。验证只用了手工构造的旧版数据库，**没有在真实的旧资料库上运行过**，首次使用请先 `--dry-run`。
 - coverage 重排（零依赖默认）只在同一文种的片段之间按词覆盖重排，每个名次上的文种保持检索器给出的结果；它不判断跨语言相关性，cross-encoder 才处理跨语言排序。此前“对跨语言不降序”的说法只在所有候选覆盖度相同时成立，混语候选池中并不成立；重排器这一步已在 `app/rerank.py` 修正并由 `tests/test_rerank_coverage.py` 覆盖，混合检索中 RRF 融合对有共同词片段的抬升仍未解决。
 - 新增 `tests/test_quality.py` 覆盖元数据、分块、重建索引、两种重排器。
 

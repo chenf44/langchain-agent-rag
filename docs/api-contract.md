@@ -54,6 +54,8 @@ Returns `{ "deleted": true }`. Frontend must confirm first. Delete by id, not pa
 
 Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`, `document_id`, `index` (0-based), `text`, `page` (1-based or null) and `section`. `text` is always a verbatim excerpt; `section` is the heading path for later pieces of a long Markdown section (empty otherwise) and is context, not quoted text. Render text safely.
 
+`document.text_origin` (this endpoint only, read-only) says where the stored text came from: `extracted` (parsed from the uploaded or original file), `reconstructed` (stitched from older chunks by re-indexing; line breaks and separators between chunks are guesses), or `legacy` (stored before provenance was recorded, or the record no longer matches the stored text). The list endpoint does not include it.
+
 ## POST /api/chat
 
 ```json

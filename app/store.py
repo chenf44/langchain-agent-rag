@@ -1,18 +1,94 @@
 """Small local knowledge store: SQLite transactions, stable chunks, no pickle."""
 
+import hashlib
 import json
+import os
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+from urllib.parse import quote
 
-from app.ingest import DocumentError, ParsedDocument, search_text
+from app.ingest import DocumentError, PageSpan, ParsedDocument, search_text
 from app.tokenize import TERMS_VERSION, chunk_terms
+
+if TYPE_CHECKING:
+    from app.reindex import DocumentPlan
 
 # SQLite's default limit on bound parameters is 32766; stay far below it per query.
 _ID_BATCH = 900
+
+# Where a document's stored text came from. `extracted`: parsed from the file itself.
+# `reconstructed`: stitched from older chunks, so line breaks and separators are guesses.
+# `legacy`: stored before this was recorded; it may be either.
+TEXT_ORIGINS = ("extracted", "legacy", "reconstructed")
+CAPACITY_MESSAGE = "已达到本地知识库容量限制，请删除不再需要的资料后重试"
+LIBRARY_CHANGED_MESSAGE = "资料库在重建期间发生了变化，本次未做任何修改；请重新运行"
+BACKUP_FAILED_MESSAGE = "备份未能创建或校验失败，本次未做任何修改"
+
+
+class BackupInfo(NamedTuple):
+    path: Path
+    documents: int
+    chunks: int
+    embeddings: int
+
+
+def content_digest(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _valid_pages(raw: str | None, kind: str, length: int) -> list[PageSpan] | None:
+    """Parse stored page spans; None when they cannot describe a text of this length."""
+    try:
+        items = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(items, list) or (items and kind != "pdf"):
+        return None
+    spans: list[PageSpan] = []
+    floor = 0
+    for item in items:
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or any(type(value) is not int for value in item)
+        ):
+            return None
+        page, start, end = item
+        if not floor <= start <= end <= length:
+            return None
+        spans.append((page, start, end))
+        floor = end
+    return spans
+
+
+def _copy_database(source: Path, target: Path) -> None:
+    """Copy a live database into `target` as one self-contained, non-WAL file."""
+    with (
+        closing(sqlite3.connect(source, timeout=15)) as origin,
+        closing(sqlite3.connect(target)) as copy,
+    ):
+        origin.backup(copy)
+        # The copy inherits WAL mode; without this it would grow -wal/-shm files when opened.
+        mode = copy.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        if str(mode).lower() != "delete":
+            raise sqlite3.OperationalError(f"backup stayed in journal mode {mode}")
+
+
+def _verify_backup(path: Path) -> tuple[int, int, int]:
+    """Open the copy read-only, check it, and count documents, chunks and vectors."""
+    with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)) as conn:
+        if [tuple(row) for row in conn.execute("PRAGMA integrity_check")] != [("ok",)]:
+            raise sqlite3.DatabaseError("backup failed its integrity check")
+        documents, chunks, embeddings = (
+            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("documents", "chunks", "embeddings")
+        )
+    return documents, chunks, embeddings
 
 
 def _bump_index_version(conn: sqlite3.Connection) -> None:
@@ -91,6 +167,18 @@ class KnowledgeStore:
                     (str(TERMS_VERSION),),
                 )
                 _bump_index_version(conn)
+            # Provenance of each document's stored text. A separate table, so the
+            # `documents` columns (and older code that inserts into them) are untouched.
+            # No backfill: a missing row means "stored before this was recorded".
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS document_sources (
+                    document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    pages TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                )"""
+            )
 
     @contextmanager
     def connect(self):
@@ -136,9 +224,41 @@ class KnowledgeStore:
         docs = self.list_documents([document_id])
         return docs[0] if docs else None
 
+    @staticmethod
+    def _write_source(
+        conn: sqlite3.Connection,
+        document_id: str,
+        origin: str,
+        content: str,
+        pages: list[PageSpan],
+    ) -> None:
+        """Record where `content` came from. The hash ties the record to this exact text."""
+        conn.execute(
+            """INSERT INTO document_sources(document_id, origin, content_sha256, pages, updated_at)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(document_id) DO UPDATE SET origin=excluded.origin,
+                   content_sha256=excluded.content_sha256, pages=excluded.pages,
+                   updated_at=excluded.updated_at""",
+            (
+                document_id,
+                origin,
+                content_digest(content),
+                json.dumps([list(span) for span in pages]),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+
     def add_document(
         self, document: ParsedDocument, *, is_sample: bool = False
     ) -> tuple[dict, bool]:
+        # A paged chunk without a span for its page could never be re-indexed with its
+        # page number, so such a document is refused instead of stored.
+        if (
+            {chunk["page"] for chunk in document.chunks}
+            - {None}
+            - {page for page, _, _ in document.pages}
+        ):
+            raise ValueError("a document with paged chunks needs a page span for each page")
         # Tokenize before taking the write lock; this is the expensive part of BM25 indexing.
         terms = [
             json.dumps(
@@ -163,7 +283,7 @@ class KnowledgeStore:
             count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
             total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             if count >= self.max_documents or total_chunks + len(document.chunks) > self.max_chunks:
-                raise DocumentError("已达到本地知识库容量限制，请删除不再需要的资料后重试")
+                raise DocumentError(CAPACITY_MESSAGE)
             document_id = uuid.uuid4().hex
             created_at = datetime.now(UTC).isoformat()
             conn.execute(
@@ -197,6 +317,7 @@ class KnowledgeStore:
                     for chunk, term in zip(document.chunks, terms, strict=True)
                 ],
             )
+            self._write_source(conn, document_id, "extracted", document.content, document.pages)
             _bump_index_version(conn)
         result = self.get_document(document_id)
         assert result is not None
@@ -227,10 +348,13 @@ class KnowledgeStore:
     def replace_index(
         self, document_id: str, metadata: dict, content: str, chunks: list[dict]
     ) -> int:
-        """Atomically replace a document's chunks and metadata (for re-indexing).
+        """Atomically replace a document's chunks, metadata and stored text.
 
-        Old chunks (and their cached vectors) are cascaded away; new chunks get
-        fresh ids and will be re-embedded lazily. Returns the new chunk count.
+        Old chunks (and their cached vectors) are cascaded away; new chunks get fresh
+        ids and will be re-embedded lazily. Returns the new chunk count. Re-indexing
+        no longer uses this (see `apply_reindex`, which keeps unchanged chunks). The
+        record of where the text came from is dropped, because nothing here says
+        where the new text and chunks came from.
         """
         with self.lock, self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -244,7 +368,7 @@ class KnowledgeStore:
                 "SELECT COUNT(*) FROM chunks WHERE document_id=?", (document_id,)
             ).fetchone()[0]
             if total - existing + len(chunks) > self.max_chunks:
-                raise DocumentError("已达到本地知识库容量限制，请删除不再需要的资料后重试")
+                raise DocumentError(CAPACITY_MESSAGE)
             conn.execute("DELETE FROM chunks WHERE document_id=?", (document_id,))
             conn.executemany(
                 "INSERT INTO chunks(id, document_id, position, text, page, terms, section)"
@@ -273,6 +397,7 @@ class KnowledgeStore:
                 "UPDATE documents SET metadata=?, content=? WHERE id=?",
                 (json.dumps(metadata, ensure_ascii=False), content, document_id),
             )
+            conn.execute("DELETE FROM document_sources WHERE document_id=?", (document_id,))
             _bump_index_version(conn)
         return len(chunks)
 
@@ -379,3 +504,223 @@ class KnowledgeStore:
                     for key, value in entries.items()
                 ],
             )
+
+    # ---- text provenance, re-indexing and backup ----------------------------------
+
+    def text_origin(self, document_id: str) -> str:
+        """One of TEXT_ORIGINS; `legacy` when nothing valid is recorded for the stored text."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """SELECT d.content, s.origin, s.content_sha256 FROM documents d
+                   LEFT JOIN document_sources s ON s.document_id=d.id WHERE d.id=?""",
+                (document_id,),
+            ).fetchone()
+        if (
+            row is None
+            or row["origin"] not in TEXT_ORIGINS
+            or row["content_sha256"] != content_digest(row["content"])
+        ):
+            return "legacy"
+        return row["origin"]
+
+    def reindex_snapshot(self) -> dict:
+        """Every document with its text, chunks and source record, read in one transaction.
+
+        `source` is None unless the record is usable: a known origin, a hash equal to the
+        stored text's, and page spans that fit that text. The hash only detects a changed
+        text; chunks rewritten behind an unchanged text are caught by planning, which
+        compares the stored chunks with what the record produces.
+        """
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            version = conn.execute("SELECT value FROM meta WHERE key='index_version'").fetchone()
+            documents = [
+                dict(row)
+                for row in conn.execute(
+                    """SELECT d.id, d.digest, d.name, d.title, d.type, d.metadata, d.content,
+                       s.origin, s.content_sha256, s.pages FROM documents d
+                       LEFT JOIN document_sources s ON s.document_id=d.id
+                       ORDER BY d.created_at, d.name"""
+                )
+            ]
+            chunks: dict[str, list[dict]] = {}
+            for row in conn.execute(
+                "SELECT id, document_id, position AS 'index', text, page, section FROM chunks"
+                " ORDER BY document_id, position"
+            ):
+                chunks.setdefault(row["document_id"], []).append(dict(row))
+        for doc in documents:
+            try:
+                metadata = json.loads(doc["metadata"] or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            doc["metadata"] = metadata if isinstance(metadata, dict) else {}
+            origin, digest, raw_pages = (
+                doc.pop(key) for key in ("origin", "content_sha256", "pages")
+            )
+            doc["source"] = None
+            if origin in TEXT_ORIGINS and digest == content_digest(doc["content"]):
+                pages = _valid_pages(raw_pages, doc["type"], len(doc["content"]))
+                if pages is not None:
+                    doc["source"] = {"origin": origin, "pages": pages}
+            doc["chunks"] = chunks.get(doc["id"], [])
+        return {"version": int(version[0]) if version else 0, "documents": documents}
+
+    def apply_reindex(
+        self,
+        plans: "list[DocumentPlan]",
+        *,
+        expected_version: int,
+        expected_documents: int,
+        backup: bool = True,
+    ) -> BackupInfo | None:
+        """Write every plan in one transaction, after a verified backup. All or nothing.
+
+        The plans were computed without a lock, so the write lock is taken first and the
+        index version compared with the planned one: an upload, delete or other rebuild
+        in between aborts the run with nothing written. The backup is taken while the
+        lock is held, so it is exactly the state the plans replace.
+        """
+        if not plans:
+            return None
+        # Tokenize before taking the write lock; this is the expensive part.
+        prepared = [
+            (
+                plan,
+                [
+                    (
+                        uuid.uuid4().hex,
+                        plan.document_id,
+                        chunk["index"],
+                        chunk["text"],
+                        chunk["page"],
+                        json.dumps(
+                            chunk_terms(
+                                plan.title, plan.name, search_text(chunk["section"], chunk["text"])
+                            ),
+                            ensure_ascii=False,
+                        ),
+                        chunk["section"],
+                    )
+                    for chunk in plan.chunks
+                    if chunk["id"] is None
+                ],
+            )
+            for plan in plans
+        ]
+        with self.lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM meta WHERE key='index_version'").fetchone()
+            if (int(row[0]) if row else 0) != expected_version:
+                raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+            total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            growth = sum(len(rows) - len(plan.removed) for plan, rows in prepared)
+            if growth > 0 and total + growth > self.max_chunks:
+                raise DocumentError(CAPACITY_MESSAGE)
+            info = self.backup(expected_documents=expected_documents) if backup else None
+            bump = False
+            for plan, rows in prepared:
+                if plan.chunks_changed:
+                    conn.executemany(
+                        "DELETE FROM chunks WHERE id=?", [(chunk_id,) for chunk_id in plan.removed]
+                    )
+                    # Free UNIQUE(document_id, position) before kept chunks take new positions.
+                    conn.execute(
+                        "UPDATE chunks SET position = -position - 1 WHERE document_id=?",
+                        (plan.document_id,),
+                    )
+                    kept = [
+                        (chunk["index"], chunk["page"], chunk["id"], plan.document_id)
+                        for chunk in plan.chunks
+                        if chunk["id"] is not None
+                    ]
+                    if kept:
+                        moved = conn.executemany(
+                            "UPDATE chunks SET position=?, page=? WHERE id=? AND document_id=?",
+                            kept,
+                        ).rowcount
+                        if moved != len(kept):
+                            raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+                    conn.executemany(
+                        "INSERT INTO chunks(id, document_id, position, text, page, terms, section)"
+                        " VALUES (?,?,?,?,?,?,?)",
+                        rows,
+                    )
+                    left = conn.execute(
+                        "SELECT COUNT(*) FROM chunks WHERE document_id=? AND position < 0",
+                        (plan.document_id,),
+                    ).fetchone()[0]
+                    if left:
+                        raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+                for column, changed, value in (
+                    (
+                        "metadata",
+                        plan.metadata_changed,
+                        json.dumps(plan.metadata, ensure_ascii=False),
+                    ),
+                    ("content", plan.content_changed, plan.content),
+                ):
+                    if changed:
+                        conn.execute(
+                            f"UPDATE documents SET {column}=? WHERE id=?", (value, plan.document_id)
+                        )
+                if not conn.execute(
+                    "SELECT 1 FROM documents WHERE id=?", (plan.document_id,)
+                ).fetchone():
+                    raise DocumentError(LIBRARY_CHANGED_MESSAGE)
+                self._write_source(conn, plan.document_id, plan.origin, plan.content, plan.pages)
+                bump = bump or plan.chunks_changed or plan.metadata_changed
+            if bump:
+                _bump_index_version(conn)
+        return info
+
+    def backup(self, *, expected_documents: int | None = None) -> BackupInfo:
+        """Write a verified copy of the whole database to `<data dir>/backups/`.
+
+        Uses SQLite's online backup, which is correct in WAL mode where copying the file
+        is not. The copy is built under a `.partial` name and only renamed once it has
+        been converted to a single file, reopened read-only and checked, so a file with
+        the final name is always a complete backup. Never pruned automatically. It holds
+        the whole library including account password hashes, hence mode 0600.
+        """
+        directory = self.path.parent / "backups"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        partial: Path | None = None
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            for attempt in range(1, 1000):
+                suffix = "" if attempt == 1 else f"-{attempt}"
+                target = directory / f"knowledge-{stamp}{suffix}.sqlite3"
+                candidate = target.with_name(target.name + ".partial")
+                if target.exists():
+                    continue
+                try:
+                    os.close(os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                except FileExistsError:
+                    continue
+                partial = candidate
+                if not target.exists():  # nobody finished this name in the meantime
+                    break
+                partial.unlink()
+                partial = None
+            else:
+                raise OSError("no free backup file name")
+            _copy_database(self.path, partial)
+            documents, chunks, embeddings = _verify_backup(partial)
+            if documents < 1 or (
+                expected_documents is not None and documents != expected_documents
+            ):
+                raise sqlite3.DatabaseError("backup does not hold the expected documents")
+            os.replace(partial, target)
+        except BaseException as exc:
+            # Also on Ctrl-C: never leave something that could be mistaken for a backup.
+            if partial is not None:
+                for leftover in (
+                    partial,
+                    *(Path(f"{partial}{tail}") for tail in ("-journal", "-wal", "-shm")),
+                ):
+                    leftover.unlink(missing_ok=True)
+            if isinstance(exc, sqlite3.Error | OSError):
+                raise DocumentError(BACKUP_FAILED_MESSAGE) from exc
+            raise
+        return BackupInfo(target, documents, chunks, embeddings)

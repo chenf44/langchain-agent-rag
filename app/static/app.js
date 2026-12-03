@@ -1273,6 +1273,7 @@
       if (!result?.document || !Array.isArray(result.chunks)) throw new Error('文档内容格式不完整，请稍后重试。');
       assign('preview-title', documentTitle(result.document));
       assign('preview-meta', `${text(result.document.name)} · ${formatBytes(result.document.size)} · ${result.chunks.length} 个片段`);
+      if (result.document.text_origin === 'reconstructed') byId('preview-meta').textContent += ' · 文本由旧版片段拼接重建，换行与分隔可能与原件不同';
       body.replaceChildren();
       let highlight;
       result.chunks.forEach((chunk, index) => {

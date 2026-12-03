@@ -8,6 +8,7 @@ Improvements over a naive fixed-size splitter:
 import datetime
 import hashlib
 import io
+import itertools
 import math
 import re
 from dataclasses import dataclass, field
@@ -35,6 +36,17 @@ MAX_SECTION_CHARS = 120
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
+# A segment is one page of a PDF (1-based number) or a whole text document (None).
+Segment = tuple[int | None, str]
+# Where a PDF page sits in the stored text: (page, start, end) offsets into `content`.
+PageSpan = tuple[int, int, int]
+PAGE_SEPARATOR = "\n\n"
+HEADING_PATH_SEPARATOR = " \u203a "
+_SENTENCE_END = "\u3002\uff01\uff1f\uff1b"
+# A shared run shorter than this must also sit on word or sentence boundaries to count
+# as splitter overlap; a longer one is taken as overlap without that check.
+_UNCHECKED_OVERLAP = 16
+
 
 @dataclass(frozen=True)
 class ParsedDocument:
@@ -46,6 +58,8 @@ class ParsedDocument:
     chunks: list[dict]
     metadata: dict = field(default_factory=dict)
     content: str = ""
+    # Empty for Markdown and text; one span per page for a PDF.
+    pages: list[PageSpan] = field(default_factory=list)
 
 
 class _NoAliasLoader(yaml.SafeLoader):
@@ -158,7 +172,7 @@ def split_markdown_sections(text: str) -> list[tuple[str, str]]:
         end = headings[index + 1][0] if index + 1 < len(headings) else len(text)
         header_levels = {k: v for k, v in header_levels.items() if k < level}
         header_levels[level] = title
-        path = " \u203a ".join(header_levels[k] for k in sorted(header_levels))
+        path = HEADING_PATH_SEPARATOR.join(header_levels[k] for k in sorted(header_levels))
         sections.append((path, text[start:end]))
     return sections
 
@@ -220,28 +234,197 @@ def chunk_plain(text: str, settings: Settings) -> list[tuple[str, str]]:
     return [("", part) for part in _sub_split(text, settings)]
 
 
-def reconstruct_content(chunks: list[dict], max_overlap: int) -> str:
+def join_segments(segments: list[Segment]) -> tuple[str, list[PageSpan]]:
+    """The stored text of a document and where each numbered page sits in it."""
+    if len({page is None for page, _ in segments}) > 1:
+        raise ValueError("numbered and unnumbered segments cannot be mixed")
+    spans: list[PageSpan] = []
+    offset = 0
+    for position, (page, text) in enumerate(segments):
+        if position:
+            offset += len(PAGE_SEPARATOR)
+        if page is not None:
+            spans.append((page, offset, offset + len(text)))
+        offset += len(text)
+    return PAGE_SEPARATOR.join(text for _, text in segments), spans
+
+
+def split_segments(content: str, pages: list[PageSpan]) -> list[Segment]:
+    """The inverse of `join_segments`: the segments that were chunked."""
+    if not pages:
+        return [(None, content)]
+    return [(page, content[start:end]) for page, start, end in pages]
+
+
+def chunk_segments(kind: str, segments: list[Segment], settings: Settings) -> list[dict]:
+    """The one chunking entry point, shared by upload and re-indexing.
+
+    Because both paths call this on the same segments, re-indexing a document whose
+    stored text and settings have not changed reproduces its chunks exactly.
+    """
+    chunks: list[dict] = []
+    for page, text in segments:
+        pieces = (
+            chunk_markdown(text, settings)
+            if kind == "md" and page is None
+            else chunk_plain(text, settings)
+        )
+        for section, piece in pieces:
+            chunks.append({"index": len(chunks), "text": piece, "page": page, "section": section})
+    return chunks
+
+
+def _overlap(previous: str, text: str) -> int:
+    """Length of the splitter overlap between the end of `previous` and the start of `text`.
+
+    The search is bounded by the two texts alone, not by today's CHUNK_OVERLAP: the
+    chunks may have been cut with a larger overlap than the current setting. A short
+    match counts only when it sits on boundaries at both ends, so a shared letter or
+    a word that merely starts the same way is not swallowed.
+    """
+    for size in range(min(len(previous), len(text)), 0, -1):
+        # The last characters must agree; checking them first avoids most slicing.
+        if previous[-1] != text[size - 1] or previous[-size:] != text[:size]:
+            continue
+        if size >= _UNCHECKED_OVERLAP:
+            return size
+        before = (
+            size == len(previous)
+            or previous[-size - 1].isspace()
+            or previous[-size - 1] in _SENTENCE_END
+            or text[0] in _SENTENCE_END
+        )
+        after = (
+            size == len(text)
+            or text[size].isspace()
+            or text[size] in _SENTENCE_END
+            or text[size - 1] in _SENTENCE_END
+        )
+        if before and after:
+            return size
+    return 0
+
+
+def reconstruct_content(chunks: list[dict], max_overlap: int = 0) -> str:
     """Best-effort join of ordered chunks by removing splitter overlap.
 
-    Used only for migrating previously indexed documents that predate storing
-    full extracted text. Exact reconstruction is not guaranteed; the result is
-    only re-parsed into chunks, never returned to users as canonical source text.
+    Used only for documents that predate storing the extracted text. The result is a
+    guess: line breaks and separators between chunks are not recoverable, and repeated
+    passages can be joined wrongly. Text produced here is stored, so callers must label
+    it as reconstructed. `max_overlap` is accepted for compatibility and ignored.
     """
-    if not chunks:
+    texts = [
+        chunk["text"]
+        for chunk in sorted(chunks, key=lambda item: item["index"])
+        if chunk["text"].strip()
+    ]
+    if not texts:
         return ""
+    result = texts[0]
+    for text in texts[1:]:
+        size = _overlap(result, text)
+        if size:
+            result += text[size:]
+        elif text[0] in _SENTENCE_END:
+            # An older splitter put the closing 。 at the start of the next chunk.
+            result += text
+        else:
+            # Chunks are stripped, so a separator is needed for a heading to stay a heading.
+            result += PAGE_SEPARATOR + text
+    return result
+
+
+def strip_heading_paths(chunks: list[dict]) -> tuple[list[dict], int]:
+    """Remove heading paths that an older chunker wrote into the chunk text itself.
+
+    Later pieces of a long Markdown section used to be stored as `A \u203a B`, a blank
+    line, then the piece. That first line is context, not document text, and it hides
+    the splitter overlap behind it. It is recognised only when the previous chunk starts
+    with the same line or with the heading the path ends in. Returns copies of the
+    chunks and the number of prefixes removed.
+    """
     ordered = sorted(chunks, key=lambda item: item["index"])
-    pieces = [ordered[0]["text"]]
-    for chunk in ordered[1:]:
+    result: list[dict] = []
+    removed = 0
+    previous_path = ""
+    previous_titles: set[str] = set()
+    for chunk in ordered:
         text = chunk["text"]
-        previous = pieces[-1]
-        overlap = 0
-        limit = min(len(previous), len(text), max_overlap + 200)
-        for size in range(limit, 0, -1):
-            if previous[-size:] == text[:size]:
-                overlap = size
-                break
-        pieces.append(text[overlap:])
-    return "".join(pieces)
+        first, separator, rest = text.partition(PAGE_SEPARATOR)
+        line = text.split("\n", 1)[0]
+        heading = HEADING_RE.match(line)
+        if (
+            separator
+            and rest.strip()
+            and "\n" not in first
+            and first.strip()
+            and not chunk.get("section")
+            and heading is None
+            and (
+                first == previous_path
+                or first.split(HEADING_PATH_SEPARATOR)[-1].strip() in previous_titles
+            )
+        ):
+            removed += 1
+            # Every later piece of the section repeats this exact line.
+            previous_path, previous_titles = first, set()
+            result.append({**chunk, "text": rest})
+            continue
+        result.append(dict(chunk))
+        previous_path = ""
+        # Both spellings of the title: with and without a closing run of `#`.
+        previous_titles = (
+            {heading.group(2).strip(), line.strip().lstrip("#").strip()} if heading else set()
+        )
+    return result, removed
+
+
+def page_runs(chunks: list[dict]) -> list[tuple[int | None, list[dict]]]:
+    """Chunks with text, in order, grouped into consecutive runs of the same page."""
+    ordered = [
+        chunk for chunk in sorted(chunks, key=lambda item: item["index"]) if chunk["text"].strip()
+    ]
+    return [
+        (page, list(group))
+        for page, group in itertools.groupby(ordered, key=lambda item: item["page"])
+    ]
+
+
+def reconstruct_segments(chunks: list[dict]) -> list[Segment]:
+    """Stitch chunks back into text page by page, so page numbers survive."""
+    return [(page, reconstruct_content(group)) for page, group in page_runs(chunks)]
+
+
+def _squeeze(text: str) -> str:
+    return "".join(text.split())
+
+
+def locate_pages(content: str, chunks: list[dict]) -> list[PageSpan] | None:
+    """Where each PDF page sits in the stored text, or None unless the chunks prove it.
+
+    Proof: the per-page stitch of the chunks equals the stored text once whitespace is
+    ignored, and every chunk lies inside the span found for its page. The spans are
+    trimmed to the first and last non-whitespace character of each page.
+    """
+    runs = page_runs(chunks)
+    if not runs or any(page is None for page, _ in runs):
+        return None
+    dense = [_squeeze(reconstruct_content(group)) for _, group in runs]
+    if "".join(dense) != _squeeze(content):
+        return None
+    spans: list[PageSpan] = []
+    cursor = 0
+    for (page, group), squeezed in zip(runs, dense, strict=True):
+        while content[cursor].isspace():
+            cursor += 1
+        start, remaining = cursor, len(squeezed)
+        while remaining:
+            remaining -= not content[cursor].isspace()
+            cursor += 1
+        if any(_squeeze(chunk["text"]) not in squeezed for chunk in group):
+            return None
+        spans.append((page, start, cursor))
+    return spans
 
 
 def parse_document(name: str, content: bytes, settings: Settings) -> ParsedDocument:
@@ -339,26 +522,17 @@ def parse_document(name: str, content: bytes, settings: Settings) -> ParsedDocum
             )
         pages = [(None, text)]
 
-    all_chunks: list[dict] = []
-    content_parts: list[str] = []
+    segments: list[Segment] = []
     title = Path(name).stem
     for page_number, text in pages:
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
-        content_parts.append(text)
+        segments.append((page_number, text))
         if kind == "md" and page_number is None:
             # The first level-1 heading outside code blocks, not a `# comment` in a fence.
             heading = next((item for item in markdown_headings(text) if item[1] == 1), None)
             if heading:
                 title = heading[2][:160]
-        pieces = (
-            chunk_markdown(text, settings)
-            if kind == "md" and page_number is None
-            else chunk_plain(text, settings)
-        )
-        for section, piece in pieces:
-            all_chunks.append(
-                {"index": len(all_chunks), "text": piece, "page": page_number, "section": section}
-            )
+    all_chunks = chunk_segments(kind, segments, settings)
     if not all_chunks:
         raise DocumentError(
             "\u6ca1\u6709\u63d0\u53d6\u5230\u6587\u5b57\uff1b\u626b\u63cf\u7248 PDF \u9700\u8981\u5148\u505a OCR\uff0c\u672c\u7248\u672c\u4e0d\u5305\u542b OCR"
@@ -367,6 +541,7 @@ def parse_document(name: str, content: bytes, settings: Settings) -> ParsedDocum
         raise DocumentError(
             "\u6587\u6863\u7247\u6bb5\u8fc7\u591a\uff0c\u8bf7\u62c6\u5206\u6587\u6863\u540e\u5bfc\u5165"
         )
+    stored, page_spans = join_segments(segments)
     return ParsedDocument(
         name=name,
         title=title,
@@ -375,5 +550,6 @@ def parse_document(name: str, content: bytes, settings: Settings) -> ParsedDocum
         digest=hashlib.sha256(content).hexdigest(),
         chunks=all_chunks,
         metadata=metadata,
-        content="\n\n".join(content_parts),
+        content=stored,
+        pages=page_spans,
     )

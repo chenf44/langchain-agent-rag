@@ -340,6 +340,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         doc = store.get_document(document_id)
         if doc is None:
             raise HTTPException(status_code=404, detail="文档不存在或已被删除")
+        doc["text_origin"] = store.text_origin(document_id)
         return {"document": doc, "chunks": store.chunks([document_id])}
 
     @app.delete("/api/documents/{document_id}")
