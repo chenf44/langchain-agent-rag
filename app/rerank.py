@@ -4,9 +4,15 @@ Reranking re-orders the candidate pool a retriever produced. Two strategies are
 provided:
 
 - ``coverage``: a lightweight, dependency-free rescoring that rewards candidates
-  containing more of the query's terms (weighted by rarity). It helps same-language
-  precision but is neutral for cross-lingual matches (zero term overlap), so it
-  never reorders a purely semantic cross-lingual result downward.
+  containing more of the query's distinct terms (every term counts the same). Term
+  overlap says nothing about a passage written in another script, so each candidate
+  is classed as Chinese or not and each of the two groups is re-sorted inside the
+  ranks it already held. Every rank keeps a passage of the same script: a passage
+  only changes places with passages of its own script, and within each script the
+  order is exactly what plain coverage rescoring gives. That is all this reranker
+  promises. It does not judge cross-lingual relevance, and in hybrid mode the RRF
+  fusion in the retriever still lifts passages that share words with the query
+  before reranking starts; that part is still open.
 - ``cross_encoder``: a real cross-encoder (e.g. BAAI/bge-reranker-v2-m3) that
   jointly encodes (query, passage). This is the option that improves cross-lingual
   ranking. It needs the optional ``sentence-transformers`` extra and downloads a
@@ -46,8 +52,50 @@ class NoReranker:
         return candidates[:top_k]
 
 
+# The script of a passage is read from its prose: fenced code, inline code spans and URLs
+# are Latin whatever language the passage is written in.
+_NON_PROSE_RE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|https?://[!-~]+", re.DOTALL)
+
+# A passage counts as Chinese once a fifth of the distinct terms in its prose are Han.
+# Chinese text routinely embeds Latin identifiers and product names, English text rarely
+# embeds Han, hence a threshold well below one half.
+_HAN_SHARE = 0.2
+
+
+def _han_share(terms: set[str]) -> float | None:
+    """Share of Han terms among the terms that carry a script; None when no term does."""
+    han = latin = 0
+    for term in terms:
+        if term[0] >= "\u3400":
+            han += 1
+        elif any(char.isalpha() for char in term):
+            latin += 1
+    return han / (han + latin) if han + latin else None
+
+
+def _is_han(text: str, terms: set[str]) -> bool:
+    """Whether a passage is written in Chinese; ``terms`` is ``set(tokenize(text))``.
+
+    A passage that is nothing but code or links is judged on its full text, and one
+    with no Han or Latin term at all (digits, empty) is not Chinese.
+    """
+    prose, stripped = _NON_PROSE_RE.subn(" ", text)
+    share = _han_share(set(tokenize(prose))) if stripped else None
+    if share is None:
+        share = _han_share(terms)
+    return share is not None and share >= _HAN_SHARE
+
+
 class CoverageReranker:
-    """Reweight by query-term coverage while preserving semantic-only order."""
+    """Reweight by query-term coverage, comparing only passages written in the same script.
+
+    Scores are normalized and combined with coverage over the whole pool, as plain
+    coverage rescoring does; only the sort is per script. Chinese passages are re-sorted
+    inside the ranks Chinese passages already held, and all other passages inside theirs.
+    So every rank keeps a passage of the same script, a passage only changes places with
+    passages of its own script, and within each script the order is exactly the plain
+    coverage order. Which script holds which rank is the retriever's decision.
+    """
 
     def __init__(self, score_weight: float = 0.4, coverage_weight: float = 0.6):
         self.score_weight = score_weight
@@ -58,15 +106,22 @@ class CoverageReranker:
             return []
         query_terms = set(tokenize(query))
         scores = _normalize([float(item.get("score") or 0.0) for item in candidates])
-        rescored = []
-        for item, base in zip(candidates, scores, strict=True):
-            text_terms = set(tokenize(item.get("text", "")))
+        combined: list[float] = []
+        ranks: dict[bool, list[int]] = {}
+        for rank, (item, base) in enumerate(zip(candidates, scores, strict=True)):
+            text = item.get("text") or ""
+            text_terms = set(tokenize(text))
             covered = len(query_terms & text_terms) / len(query_terms) if query_terms else 0.0
-            combined = self.score_weight * base + self.coverage_weight * covered
-            rescored.append((combined, item))
-        # Stable: ties keep the retriever's original order.
-        rescored.sort(key=lambda pair: -pair[0])
-        return [item for _, item in rescored[:top_k]]
+            combined.append(self.score_weight * base + self.coverage_weight * covered)
+            ranks.setdefault(_is_han(text, text_terms), []).append(rank)
+        result = list(candidates)
+        for held in ranks.values():
+            # Stable: ties keep the retriever's original order. The winners fill the
+            # ranks their own script already held.
+            winners = sorted(held, key=lambda rank: -combined[rank])
+            for rank, winner in zip(held, winners, strict=True):
+                result[rank] = candidates[winner]
+        return result[:top_k]
 
 
 class CrossEncoderReranker:

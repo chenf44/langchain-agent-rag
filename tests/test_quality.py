@@ -141,11 +141,15 @@ def test_reindex_extracts_metadata_and_rechunks(tmp_path):
 def test_coverage_reranker_prefers_query_term_coverage(tmp_path):
     reranker = CoverageReranker()
     candidates = [
-        {"id": "server", "text": "deployment scaling and server uptime", "score": 0.95},
+        {"id": "server", "text": "部署 扩容 与 服务器 可用性", "score": 0.95},
         {"id": "memory", "text": "记忆 上下文 保持 长期短期", "score": 0.50},
     ]
     result = reranker.rerank("记忆 上下文 保持", candidates, 2)
     assert result[0]["id"] == "memory"  # coverage beats raw score for same-language
+
+    # An English passage is not comparable on Chinese terms: it keeps the rank it held.
+    candidates[0]["text"] = "deployment scaling and server uptime"
+    assert reranker.rerank("记忆 上下文 保持", candidates, 2)[0]["id"] == "server"
 
 
 def test_coverage_reranker_is_neutral_for_cross_lingual(tmp_path):
