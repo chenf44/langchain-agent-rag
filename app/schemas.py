@@ -41,7 +41,7 @@ class VisitorKey(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["openai", "deepseek"]
+    provider: Literal["openai", "deepseek", "anthropic"]
     api_key: SecretStr
     model: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 

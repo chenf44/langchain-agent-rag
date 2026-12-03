@@ -5,9 +5,11 @@ import json
 import logging
 
 import httpx
+import httpx2
 import openai
 import pytest
 from fastapi.testclient import TestClient
+from langchain_anthropic import ChatAnthropic
 from langchain_core.embeddings import Embeddings
 from langchain_deepseek import ChatDeepSeek
 from langchain_openai import ChatOpenAI
@@ -28,6 +30,7 @@ SERVER_KEY = "sk-server-only-0000111122223333"
 ENDPOINTS = {
     "openai": "https://api.openai.com/v1/responses",
     "deepseek": "https://api.deepseek.com/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
 }
 
 
@@ -86,61 +89,96 @@ def deepseek_body(text, model):
     }
 
 
+def anthropic_body(text, model):
+    return {
+        "id": "msg_visitor",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 30, "output_tokens": 10},
+    }
+
+
+def sent_key(request) -> str:
+    # Anthropic authenticates with x-api-key, the others with a bearer token.
+    return request.headers.get("x-api-key") or request.headers["authorization"].removeprefix(
+        "Bearer "
+    )
+
+
 class Upstream:
-    """In-memory OpenAI and DeepSeek endpoints that record what the server sends."""
+    """In-memory OpenAI, DeepSeek and Anthropic endpoints that record what the server sends."""
 
     def __init__(self):
         self.requests: list[httpx.Request] = []
         self.failure = None  # an HTTP status, or an exception to raise
+        self.stop_reason = "end_turn"  # what the fake Claude reports
         self.delay = 0.0
 
     def keys(self) -> list[str]:
-        return [
-            request.headers["authorization"].removeprefix("Bearer ") for request in self.requests
-        ]
+        return [sent_key(request) for request in self.requests]
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        status, content = await self.reply(request, httpx)
+        return httpx.Response(status, **content)
+
+    async def anthropic(self, request: httpx2.Request) -> httpx2.Response:
+        # The Anthropic SDK is built on httpx2, so its fake transport speaks httpx2.
+        status, content = await self.reply(request, httpx2)
+        return httpx2.Response(status, **content)
+
+    async def reply(self, request, library) -> tuple:
         self.requests.append(request)
-        key = request.headers["authorization"].removeprefix("Bearer ")
+        key = sent_key(request)
         if self.delay:
             await asyncio.sleep(self.delay)
+        if isinstance(self.failure, httpx.HTTPError):
+            # Raise the transport error of the HTTP library this SDK uses.
+            raise getattr(library, type(self.failure).__name__)(str(self.failure))
         if isinstance(self.failure, Exception):
             raise self.failure
         if self.failure:
             # A hostile or careless upstream that echoes the credential in its error body.
-            return httpx.Response(
-                self.failure,
-                json={
-                    "error": {
-                        "message": f"secret-upstream-error for key {key}",
-                        "type": "invalid_request_error",
-                        "code": "test",
-                    }
-                },
-            )
+            error = {
+                "message": f"secret-upstream-error for key {key}",
+                "type": "invalid_request_error",
+                "code": "test",
+            }
+            return self.failure, {"json": {"type": "error", "error": error}}
         body = json.loads(request.content)
         text = f"答案来自密钥尾号 {key[-4:]}。[S1]"
         if request.url.host == "api.openai.com":
-            return httpx.Response(200, json=openai_body(text, body["model"]))
-        return httpx.Response(200, json=deepseek_body(text, body["model"]))
+            return 200, {"json": openai_body(text, body["model"])}
+        if request.url.host == "api.anthropic.com":
+            reply = {**anthropic_body(text, body["model"]), "stop_reason": self.stop_reason}
+            return 200, {"json": reply}
+        return 200, {"json": deepseek_body(text, body["model"])}
 
 
 @pytest.fixture
 def upstream(monkeypatch):
     upstream = Upstream()
     client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    client2 = httpx2.AsyncClient(transport=httpx2.MockTransport(upstream.anthropic))
     built = []
 
-    def factory(cls):
+    def factory(cls, http_client=client):
         def build(**kwargs):
             built.append(kwargs)
             kwargs["max_retries"] = 0
-            return cls(**kwargs, http_async_client=client)
+            return cls(**kwargs, http_async_client=http_client)
 
         return build
 
     monkeypatch.setattr("app.engine.ChatOpenAI", factory(ChatOpenAI))
     monkeypatch.setattr("app.engine.ChatDeepSeek", factory(ChatDeepSeek))
+    monkeypatch.setattr("app.engine.ChatAnthropic", factory(ChatAnthropic, client2))
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://not-authorized.example")
+    monkeypatch.setenv("ANTHROPIC_API_URL", "https://not-authorized.example")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-environment-key-must-not-be-used")
     # An SDK-level endpoint override in the environment must never redirect a visitor key.
     monkeypatch.setenv("OPENAI_API_BASE", "https://not-authorized.example/v1")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://not-authorized.example/v1")
@@ -148,6 +186,7 @@ def upstream(monkeypatch):
     upstream.built = built
     yield upstream
     asyncio.run(client.aclose())
+    asyncio.run(client2.aclose())
 
 
 def add_document(target_settings):
@@ -168,7 +207,7 @@ def ask(client, provider="openai", key=VISITOR_KEY, mode="rag", **extra):
     )
 
 
-@pytest.mark.parametrize("provider", ["openai", "deepseek"])
+@pytest.mark.parametrize("provider", ["openai", "deepseek", "anthropic"])
 @pytest.mark.parametrize("mode", ["rag", "agent"])
 def test_visitor_key_answers_without_a_server_key(settings, upstream, provider, mode):
     add_document(settings)
@@ -179,7 +218,14 @@ def test_visitor_key_answers_without_a_server_key(settings, upstream, provider, 
     result = response.json()
     assert "尾号 3333" in result["answer"]
     assert result["mode"] == mode
-    assert result["model"] == (settings.openai_model if provider == "openai" else "deepseek-flash")
+    assert (
+        result["model"]
+        == {
+            "openai": settings.openai_model,
+            "deepseek": "deepseek-flash",
+            "anthropic": settings.anthropic_model,
+        }[provider]
+    )
     if mode == "rag":  # the scripted upstream answers the agent without calling a tool
         assert result["sources"][0]["cited"] is True
     assert set(upstream.keys()) == {VISITOR_KEY}
@@ -191,6 +237,12 @@ def test_visitor_key_answers_without_a_server_key(settings, upstream, provider, 
         assert body["max_output_tokens"] == settings.openai_max_output_tokens
         assert body["reasoning"] == {"effort": settings.openai_reasoning_effort}
         assert body["store"] is False
+    elif provider == "anthropic":
+        assert body["max_tokens"] == settings.anthropic_max_output_tokens
+        # Current Claude models reject sampling parameters and explicit thinking budgets.
+        assert not {"temperature", "top_p", "top_k", "thinking"} & set(body)
+        # The key in the server's environment is never sent in any header.
+        assert "sk-ant-environment" not in str(upstream.requests[0].headers.raw)
     else:
         assert body["max_tokens"] == 1800
         assert body["thinking"] == {"type": settings.deepseek_thinking}
@@ -238,10 +290,14 @@ def test_visitor_key_never_goes_to_a_server_configured_endpoint(settings, upstre
     with TestClient(create_app(config)) as client:
         assert ask(client, "deepseek").status_code == 200
         assert ask(client, "openai").status_code == 200
+        assert ask(client, "anthropic").status_code == 200
     assert [str(request.url) for request in upstream.requests] == [
         ENDPOINTS["deepseek"],
         ENDPOINTS["openai"],
+        ENDPOINTS["anthropic"],
     ]
+    # Nor does a key from the server's environment ever replace the visitor's.
+    assert upstream.keys()[-1] == VISITOR_KEY
 
 
 def test_visitor_key_absent_from_logs_database_and_responses(settings, upstream, caplog):
@@ -343,7 +399,7 @@ def test_disabled_switch_returns_a_clear_error(settings, upstream):
 @pytest.mark.parametrize(
     "visitor",
     [
-        {"provider": "anthropic", "api_key": VISITOR_KEY},
+        {"provider": "gemini", "api_key": VISITOR_KEY},
         {"provider": "ollama", "api_key": VISITOR_KEY},
         {"provider": "https://evil.example/v1", "api_key": VISITOR_KEY},
         {"provider": "OpenAI", "api_key": VISITOR_KEY},
@@ -379,7 +435,9 @@ def test_invalid_provider_key_or_model_rejected(settings, upstream, visitor):
     assert upstream.requests == [] and upstream.built == []
 
 
-@pytest.mark.parametrize("provider,label", [("openai", "OpenAI"), ("deepseek", "DeepSeek")])
+@pytest.mark.parametrize(
+    "provider,label", [("openai", "OpenAI"), ("deepseek", "DeepSeek"), ("anthropic", "Claude")]
+)
 @pytest.mark.parametrize(
     "failure,status,fragment",
     [
@@ -530,6 +588,7 @@ def test_status_lists_visitor_providers_without_secrets(settings):
         "providers": [
             {"name": "openai", "label": "OpenAI", "default_model": "gpt-team"},
             {"name": "deepseek", "label": "DeepSeek", "default_model": "deepseek-flash"},
+            {"name": "anthropic", "label": "Claude", "default_model": "claude-opus-5-5"},
         ],
     }
 
@@ -540,3 +599,17 @@ def test_missing_server_key_message_is_unchanged_without_a_visitor_key(settings,
     assert response.status_code == 503
     assert "DEEPSEEK_API_KEY" in response.json()["detail"]
     assert upstream.built == []
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal"])
+def test_truncated_or_declined_claude_answer_is_not_presented_as_complete(
+    settings, upstream, stop_reason
+):
+    add_document(settings)
+    upstream.stop_reason = stop_reason
+    with TestClient(create_app(settings)) as client:
+        response = ask(client, "anthropic")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["answer"].startswith("模型响应未完成")
+    assert result["warnings"]

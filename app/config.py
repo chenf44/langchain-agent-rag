@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     deepseek_model: str = "deepseek-flash"
     # Use non-thinking mode for a simpler, bounded tool-calling baseline.
     deepseek_thinking: Literal["disabled", "enabled"] = "disabled"
+    # Claude is offered to visitors who bring their own Anthropic key (see
+    # ALLOW_VISITOR_KEYS); it is not a CHAT_PROVIDER for the server's own key.
+    anthropic_model: str = "claude-opus-5-5"
+    anthropic_max_output_tokens: int = Field(default=16_000, ge=1024, le=64_000)
     model_timeout: float = Field(default=45, ge=1, le=180)
     request_timeout: float = Field(default=120, ge=10, le=300)
     max_agent_steps: int = Field(default=16, ge=4, le=40)
@@ -81,7 +85,7 @@ class Settings(BaseSettings):
     # Turn on when the site is served over HTTPS so the cookie is never sent in clear text.
     session_cookie_secure: bool = False
 
-    # Let a visitor answer with their own OpenAI or DeepSeek key, sent with each chat
+    # Let a visitor answer with their own OpenAI, DeepSeek or Anthropic key, sent with each chat
     # request and never stored. Turn off on an instance whose documents must only ever
     # reach the provider the operator configured.
     allow_visitor_keys: bool = True
@@ -105,7 +109,7 @@ class Settings(BaseSettings):
             raise ValueError("非本地 API 必须使用 HTTPS，以免明文传输密钥和文档")
         return value.rstrip("/")
 
-    @field_validator("openai_model", "deepseek_model")
+    @field_validator("openai_model", "deepseek_model", "anthropic_model")
     @classmethod
     def validate_model_name(cls, value: str) -> str:
         if not value.strip() or len(value) > 160 or any(character.isspace() for character in value):

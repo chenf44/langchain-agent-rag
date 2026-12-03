@@ -9,6 +9,7 @@ from typing import Annotated
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
+from langchain_anthropic import ChatAnthropic
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -94,11 +95,14 @@ class UsageCollector(BaseCallbackHandler):
                 self.usage[key] = self.usage.get(key, 0) + int(metadata[key])
         status = message.response_metadata.get("status")
         finish = message.response_metadata.get("finish_reason")
+        # Claude reports a truncated or declined answer as a stop reason.
+        stop = message.response_metadata.get("stop_reason")
         if status in {"failed", "cancelled", "queued", "in_progress"}:
             raise ModelServiceError("模型服务未完成请求，请稍后重试")
         if (
             status == "incomplete"
             or finish in {"length", "content_filter"}
+            or stop in {"max_tokens", "refusal"}
             or message.invalid_tool_calls
         ):
             raise IncompleteModelResponse(message)
@@ -174,6 +178,19 @@ def _provider_model(
             timeout=settings.model_timeout,
             max_retries=1,
             **options,
+        )
+    if provider == "anthropic":
+        # Explicit endpoint and key: ANTHROPIC_BASE_URL or ANTHROPIC_API_KEY in the
+        # server's environment must never be picked up for a visitor's request.
+        # No sampling parameters and no thinking override: current Claude models reject
+        # the former and decide the latter themselves.
+        return ChatAnthropic(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            max_tokens=settings.anthropic_max_output_tokens,
+            timeout=settings.model_timeout,
+            max_retries=1,
         )
     return ChatDeepSeek(
         model=model,

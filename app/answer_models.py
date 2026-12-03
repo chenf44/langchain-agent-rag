@@ -7,6 +7,7 @@ never steer the server (or the key) to another host.
 
 from dataclasses import dataclass
 
+import anthropic
 import httpx
 from openai import (
     APIStatusError,
@@ -32,11 +33,16 @@ class VisitorProvider:
 VISITOR_PROVIDERS = {
     "openai": VisitorProvider("openai", "OpenAI", "https://api.openai.com/v1"),
     "deepseek": VisitorProvider("deepseek", "DeepSeek", "https://api.deepseek.com"),
+    "anthropic": VisitorProvider("anthropic", "Claude", "https://api.anthropic.com"),
 }
 
 
 def visitor_default_model(settings: Settings, provider: str) -> str:
-    return settings.openai_model if provider == "openai" else settings.deepseek_model
+    return {
+        "openai": settings.openai_model,
+        "deepseek": settings.deepseek_model,
+        "anthropic": settings.anthropic_model,
+    }[provider]
 
 
 def visitor_key_status(settings: Settings) -> dict:
@@ -80,16 +86,26 @@ _FAILURES = {
 
 
 def visitor_failure_kind(error: BaseException) -> str:
-    if isinstance(error, AuthenticationError | PermissionDeniedError):
+    # The OpenAI and Anthropic SDKs have separate exception trees with the same names.
+    if isinstance(
+        error,
+        AuthenticationError
+        | PermissionDeniedError
+        | anthropic.AuthenticationError
+        | anthropic.PermissionDeniedError,
+    ):
         return "auth"
-    if isinstance(error, RateLimitError):
+    if isinstance(error, RateLimitError | anthropic.RateLimitError):
         return "quota"
-    if isinstance(error, NotFoundError):
+    if isinstance(error, NotFoundError | anthropic.NotFoundError):
         return "model"
-    if isinstance(error, APITimeoutError | httpx.TimeoutException | TimeoutError):
+    if isinstance(
+        error,
+        APITimeoutError | anthropic.APITimeoutError | httpx.TimeoutException | TimeoutError,
+    ):
         return "timeout"
-    if isinstance(error, APIStatusError) and error.status_code == 402:
-        return "quota"  # DeepSeek reports an exhausted balance as 402.
+    if isinstance(error, APIStatusError | anthropic.APIStatusError) and error.status_code == 402:
+        return "quota"  # An exhausted balance is reported as 402.
     return "other"
 
 
