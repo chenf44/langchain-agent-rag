@@ -1,0 +1,168 @@
+{
+  "generated_by": "uv run python -m scripts.evaluate --write-baseline",
+  "questions": 56,
+  "corpus": {
+    "documents": 6,
+    "chunks": 36
+  },
+  "config": {
+    "chunk_size": 850,
+    "chunk_overlap": 120,
+    "rerank_top_n": 20,
+    "top_k": 8
+  },
+  "runs": {
+    "bm25/none": {
+      "overall": {
+        "n": 56,
+        "recall@1": 0.5536,
+        "recall@4": 0.6964,
+        "recall@8": 0.8036,
+        "all_recall@1": 0.4464,
+        "all_recall@4": 0.6786,
+        "all_recall@8": 0.7857,
+        "mrr": 0.6349
+      },
+      "by_type": {
+        "factual": {
+          "n": 25,
+          "recall@1": 0.84,
+          "recall@4": 1.0,
+          "recall@8": 1.0,
+          "all_recall@1": 0.84,
+          "all_recall@4": 1.0,
+          "all_recall@8": 1.0,
+          "mrr": 0.9133
+        },
+        "paraphrase": {
+          "n": 15,
+          "recall@1": 0.2667,
+          "recall@4": 0.4667,
+          "recall@8": 0.8667,
+          "all_recall@1": 0.2667,
+          "all_recall@4": 0.4667,
+          "all_recall@8": 0.8667,
+          "mrr": 0.4147
+        },
+        "cross_lingual": {
+          "n": 8,
+          "recall@1": 0.0,
+          "recall@4": 0.0,
+          "recall@8": 0.0,
+          "all_recall@1": 0.0,
+          "all_recall@4": 0.0,
+          "all_recall@8": 0.0,
+          "mrr": 0.0
+        },
+        "multi_doc": {
+          "n": 8,
+          "recall@1": 0.75,
+          "recall@4": 0.875,
+          "recall@8": 0.875,
+          "all_recall@1": 0.0,
+          "all_recall@4": 0.75,
+          "all_recall@8": 0.75,
+          "mrr": 0.8125
+        }
+      },
+      "by_language": {
+        "zh": {
+          "n": 42,
+          "recall@1": 0.619,
+          "recall@4": 0.8095,
+          "recall@8": 0.9524,
+          "all_recall@1": 0.5,
+          "all_recall@4": 0.7857,
+          "all_recall@8": 0.9286,
+          "mrr": 0.7275
+        },
+        "en": {
+          "n": 14,
+          "recall@1": 0.3571,
+          "recall@4": 0.3571,
+          "recall@8": 0.3571,
+          "all_recall@1": 0.2857,
+          "all_recall@4": 0.3571,
+          "all_recall@8": 0.3571,
+          "mrr": 0.3571
+        }
+      }
+    },
+    "bm25/coverage": {
+      "overall": {
+        "n": 56,
+        "recall@1": 0.5536,
+        "recall@4": 0.6964,
+        "recall@8": 0.8036,
+        "all_recall@1": 0.4464,
+        "all_recall@4": 0.6786,
+        "all_recall@8": 0.7857,
+        "mrr": 0.6349
+      },
+      "by_type": {
+        "factual": {
+          "n": 25,
+          "recall@1": 0.88,
+          "recall@4": 1.0,
+          "recall@8": 1.0,
+          "all_recall@1": 0.88,
+          "all_recall@4": 1.0,
+          "all_recall@8": 1.0,
+          "mrr": 0.9333
+        },
+        "paraphrase": {
+          "n": 15,
+          "recall@1": 0.2,
+          "recall@4": 0.4667,
+          "recall@8": 0.8667,
+          "all_recall@1": 0.2,
+          "all_recall@4": 0.4667,
+          "all_recall@8": 0.8667,
+          "mrr": 0.3813
+        },
+        "cross_lingual": {
+          "n": 8,
+          "recall@1": 0.0,
+          "recall@4": 0.0,
+          "recall@8": 0.0,
+          "all_recall@1": 0.0,
+          "all_recall@4": 0.0,
+          "all_recall@8": 0.0,
+          "mrr": 0.0
+        },
+        "multi_doc": {
+          "n": 8,
+          "recall@1": 0.75,
+          "recall@4": 0.875,
+          "recall@8": 0.875,
+          "all_recall@1": 0.0,
+          "all_recall@4": 0.75,
+          "all_recall@8": 0.75,
+          "mrr": 0.8125
+        }
+      },
+      "by_language": {
+        "zh": {
+          "n": 42,
+          "recall@1": 0.619,
+          "recall@4": 0.8095,
+          "recall@8": 0.9524,
+          "all_recall@1": 0.5,
+          "all_recall@4": 0.7857,
+          "all_recall@8": 0.9286,
+          "mrr": 0.7275
+        },
+        "en": {
+          "n": 14,
+          "recall@1": 0.3571,
+          "recall@4": 0.3571,
+          "recall@8": 0.3571,
+          "all_recall@1": 0.2857,
+          "all_recall@4": 0.3571,
+          "all_recall@8": 0.3571,
+          "mrr": 0.3571
+        }
+      }
+    }
+  }
+}

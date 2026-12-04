@@ -142,7 +142,7 @@ uv run --extra rerank uvicorn app.main:app --host 127.0.0.1 --port 8000
 | [接口结构](<../app/schemas.py>) / [契约](<api-contract.md>) | 请求/来源/响应 |
 | [网页](<../app/static/index.html>) / [逻辑](<../app/static/app.js>) / [样式](<../app/static/styles.css>) | 页面与检索快捷切换 |
 | [质量单测](<../tests/test_quality.py>) / [回归单测](<../tests/test_regressions.py>) | 新增质量能力与边界 |
-| [浏览器验收](<../scripts/browser_smoke.py>) / [示例评测](<../scripts/evaluate_retrieval.py>) | 离线测试工具，不是业务质量保证 |
+| [浏览器验收](<../scripts/browser_smoke.py>) / [示例评测](<../scripts/evaluate.py>)（[说明](<../eval/README.md>)） | 离线测试工具，不是业务质量保证 |
 | [依赖](<../pyproject.toml>) / [锁文件](<../uv.lock>) / [pip 清单](<../requirements.txt>) | 安装与复现 |
 | [架构说明](<architecture.md>) / [验证记录](<verification.md>) | 部分历史说明，须与源码核对 |
 

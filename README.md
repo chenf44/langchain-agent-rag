@@ -326,7 +326,7 @@ uv run python -m scripts.browser_embedding_models --executable-path /path/to/chr
 uv run pytest -q
 uv run ruff check app tests scripts
 uv run ruff format --check app tests scripts
-uv run python -m scripts.evaluate_retrieval
+uv run python -m scripts.evaluate
 # 另一个终端先启动服务，再执行浏览器验收；需要本机 Google Chrome。
 # 该脚本不会登录：请对一个 AUTH_REQUIRED=false 的独立测试实例运行。
 uv run python -m scripts.browser_smoke --url http://127.0.0.1:8000
@@ -337,6 +337,10 @@ uv run python -m scripts.browser_presentation
 # 检索中都只返回符合的文档；空范围返回固定提示且不调用模型；已消失的取值保持勾选并阻止发送。
 uv run python -m scripts.browser_metadata_filter
 ```
+
+评测：[`eval/`](<eval/README.md>) 有 64 个针对示例文档的问题。`uv run python -m scripts.evaluate` 离线报告检索 Recall@k 与 MRR，
+`tests/test_eval_retrieval.py` 在 bm25 指标低于 [`eval/baseline.json`](<eval/baseline.json>) 0.02 以上时失败；
+`--answers --yes` 用服务端模型评测回答与引用（会产生模型调用）。范围与局限见 [评测说明](<eval/README.md>)。
 
 测试不使用真实密钥，不发外部模型请求。除了文档/API/检索测试，还用受控 `BaseChatModel` 验证真实 `create_agent` 图循环，并通过 HTTP MockTransport 验证 `ChatOpenAI` Responses 与 `ChatDeepSeek` 的工具序列化、用量及错误响应处理。这不是两家服务的真实账户验收。
 
