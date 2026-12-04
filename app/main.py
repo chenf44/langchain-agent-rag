@@ -22,7 +22,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from ollama import ResponseError as OllamaResponseError
 from openai import (
@@ -54,6 +54,8 @@ from app.store import KnowledgeStore
 logger = logging.getLogger("zhiyu")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_COOKIE = "zhiyu_session"
+# A comment line on an idle answer stream keeps proxies from closing it.
+HEARTBEAT_SECONDS = 15.0
 # Stands in for the signed-in user when AUTH_REQUIRED=false and everyone may manage the
 # library (meant for a single-user instance; the name must not claim where it runs).
 LOCAL_USER = User(id=0, username="管理员", role="admin")
@@ -430,8 +432,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="文档不存在或已被删除")
         return {"deleted": True}
 
-    @app.post("/api/chat", response_model=ChatResponse)
-    async def chat(body: ChatRequest, user: User = Depends(current_user)):
+    def check_chat_request(body: ChatRequest) -> None:
+        """The checks both chat endpoints make before taking a slot."""
         if body.visitor_key is not None and not settings.allow_visitor_keys:
             raise HTTPException(
                 status_code=403,
@@ -450,76 +452,143 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         if app.state.chat_semaphore.locked():
             raise HTTPException(status_code=429, detail="并发问答已达上限，请等待当前请求完成")
-        started = time.perf_counter()
-        try:
-            async with app.state.chat_semaphore, asyncio.timeout(settings.request_timeout):
-                return await engine.answer(body)
-        except ModelNotConfigured as exc:
+
+    def chat_error(exc: Exception, user: User, started: float) -> HTTPException:
+        """The fixed status and message a failed turn reports; never provider text."""
+        if isinstance(exc, HTTPException):
+            return exc
+        if isinstance(exc, ModelNotConfigured):
             # The missing variable is named for administrators only.
             detail = (
                 str(exc)
                 if user.is_admin
                 else "此实例没有配置服务器模型；请切换到“本地检索”，或在「回答模型」中改用其他选项"
             )
-            raise HTTPException(status_code=503, detail=detail) from exc
-        except VisitorModelError as exc:
-            # Already a fixed message; no chain, so provider text cannot follow it.
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-        except ModelServiceError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400, detail="请求无法完成，请检查文档选择和模型配置"
-            ) from exc
-        except RetrievalError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        except AuthenticationError as exc:
-            raise HTTPException(
+            return HTTPException(status_code=503, detail=detail)
+        if isinstance(exc, VisitorModelError):
+            # Already a fixed message.
+            return HTTPException(status_code=exc.status_code, detail=str(exc))
+        if isinstance(exc, ModelServiceError):
+            return HTTPException(status_code=502, detail=str(exc))
+        if isinstance(exc, ValueError):
+            return HTTPException(status_code=400, detail="请求无法完成，请检查文档选择和模型配置")
+        if isinstance(exc, RetrievalError):
+            return HTTPException(status_code=exc.status_code, detail=str(exc))
+        if isinstance(exc, AuthenticationError):
+            return HTTPException(
                 status_code=502,
                 detail="服务器的模型或向量模型服务认证失败；需要管理员检查服务器上的 API Key",
-            ) from exc
-        except RateLimitError as exc:
-            raise HTTPException(
+            )
+        if isinstance(exc, RateLimitError):
+            return HTTPException(
                 status_code=429,
                 detail="模型或向量模型服务限流，请稍后重试；管理员可检查服务器账户的额度",
-            ) from exc
-        except (TimeoutError, APITimeoutError, httpx.TimeoutException) as exc:
-            raise HTTPException(
-                status_code=504, detail="请求超时；请缩小问题或文档范围后重试"
-            ) from exc
-        except (APIConnectionError, httpx.ConnectError, ConnectionError) as exc:
-            raise HTTPException(
+            )
+        if isinstance(exc, (TimeoutError, APITimeoutError, httpx.TimeoutException)):
+            return HTTPException(status_code=504, detail="请求超时；请缩小问题或文档范围后重试")
+        if isinstance(exc, (APIConnectionError, httpx.ConnectError, ConnectionError)):
+            return HTTPException(
                 status_code=502,
                 detail="服务器无法连接模型或向量模型服务，请稍后重试；管理员可检查服务地址和网络",
-            ) from exc
-        except OllamaResponseError as exc:
+            )
+        if isinstance(exc, OllamaResponseError):
             if exc.status_code == 404:
                 detail = "Ollama 中没有找到向量模型；需要管理员用 ollama pull 安装 OLLAMA_EMBEDDING_MODEL 指定的模型"
             elif exc.status_code == 429:
                 detail = "Ollama 向量模型服务限流，请稍后重试"
             else:
                 detail = "Ollama 向量模型请求失败；需要管理员检查 Ollama 服务状态和向量模型配置"
-            raise HTTPException(
-                status_code=429 if exc.status_code == 429 else 502, detail=detail
-            ) from exc
-        except APIStatusError as exc:
+            return HTTPException(status_code=429 if exc.status_code == 429 else 502, detail=detail)
+        if isinstance(exc, APIStatusError):
             detail = (
                 "服务器的模型服务账户余额不足；需要管理员充值后重试"
                 if exc.status_code == 402
                 else "模型或向量模型服务拒绝了请求；需要管理员检查服务器上的模型名称、权限和配置"
             )
-            raise HTTPException(status_code=502, detail=detail) from exc
+            return HTTPException(status_code=502, detail=detail)
+        # Provider exception messages can contain keys, URLs, and private text. Do not echo/log them.
+        logger.error(
+            "chat failed: %s after %dms",
+            type(exc).__name__,
+            (time.perf_counter() - started) * 1000,
+        )
+        return HTTPException(
+            status_code=500,
+            detail="问答暂时失败，请稍后重试；错误详情只记录在服务器，不会发送到浏览器",
+        )
+
+    @app.post("/api/chat", response_model=ChatResponse)
+    async def chat(body: ChatRequest, user: User = Depends(current_user)):
+        check_chat_request(body)
+        started = time.perf_counter()
+        try:
+            async with app.state.chat_semaphore, asyncio.timeout(settings.request_timeout):
+                return await engine.answer(body)
         except Exception as exc:
-            # Provider exception messages can contain keys, URLs, and private text. Do not echo/log them.
-            logger.error(
-                "chat failed: %s after %dms",
-                type(exc).__name__,
-                (time.perf_counter() - started) * 1000,
-            )
-            raise HTTPException(
-                status_code=500,
-                detail="问答暂时失败，请稍后重试；错误详情只记录在服务器，不会发送到浏览器",
-            ) from exc
+            # A visitor-key failure is not chained, so provider text cannot follow it.
+            cause = None if isinstance(exc, VisitorModelError) else exc
+            raise chat_error(exc, user, started) from cause
+
+    @app.post("/api/chat/stream", response_model=None)
+    async def chat_stream(body: ChatRequest, user: User = Depends(current_user)):
+        """/api/chat as server-sent events: progress while the answer is generated, then
+        `final` with exactly the JSON /api/chat returns, or `error` with its status and
+        fixed message. Failures before any work starts are plain HTTP errors."""
+        check_chat_request(body)
+        started = time.perf_counter()
+        semaphore = app.state.chat_semaphore
+        await semaphore.acquire()
+        deadline = asyncio.get_running_loop().time() + settings.request_timeout
+        try:
+            async with asyncio.timeout_at(deadline):
+                turn = await engine.prepare(body)
+        except Exception as exc:
+            semaphore.release()
+            cause = None if isinstance(exc, VisitorModelError) else exc
+            raise chat_error(exc, user, started) from cause
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def emit(name: str, data: dict) -> None:
+            queue.put_nowait((name, data))
+
+        async def produce() -> None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    response = await engine.answer(body, emit=emit, turn=turn)
+                emit("final", response.model_dump(mode="json"))
+            except Exception as exc:
+                error = chat_error(exc, user, started)
+                emit("error", {"status": error.status_code, "detail": error.detail})
+            finally:
+                # Also reached when the client went away and the task was cancelled.
+                semaphore.release()
+                queue.put_nowait(None)
+
+        # Started here, not in the body iterator, so the slot is released even if the
+        # response is never iterated.
+        task = asyncio.create_task(produce())
+
+        async def events():
+            try:
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), HEARTBEAT_SECONDS)
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
+                    if item is None:
+                        return
+                    name, data = item
+                    yield f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            finally:
+                # The client disconnected (or the stream ended): stop generating now.
+                task.cancel()
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app

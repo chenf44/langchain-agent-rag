@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Annotated
 
@@ -63,6 +64,14 @@ EMPTY_SCOPE_ANSWER = (
     "请调整筛选条件或检索范围后重试。"
 )
 EMPTY_SCOPE_WARNING = "所选检索范围内没有符合元数据筛选的文档；系统不会自动扩大到全部文档。"
+
+# Receives progress events of one turn as they happen: ("sources", {...}), ("step", {...})
+# and ("delta", {"text": ...}). Called synchronously; must not block.
+Emit = Callable[[str, dict], None]
+
+
+def _ignore(_name: str, _data: dict) -> None:
+    pass
 
 
 class ModelNotConfigured(RuntimeError):
@@ -133,6 +142,46 @@ async def invoke_model(
     except ValueError as exc:
         # ChatOpenAI maps an HTTP-200 Responses error object to ValueError.
         raise ModelServiceError("模型服务返回了错误或无法解析的响应，请检查模型权限后重试") from exc
+
+
+def chunk_text(message: AIMessage) -> str:
+    """Answer text of one streamed chunk: text blocks only, never reasoning or tool input."""
+    if isinstance(message.content, str):
+        return message.content
+    return "".join(
+        block.get("text", "")
+        for block in message.content
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+
+
+async def stream_model(
+    model: BaseChatModel,
+    messages: list,
+    usage: dict[str, int],
+    failures: list[BaseException],
+    emit: Emit | None,
+) -> AIMessage:
+    """invoke_model, streamed: answer text goes to `emit` as it arrives.
+
+    The same callback checks run on the merged message at the end, so an incomplete or
+    refused answer raises exactly as it does without streaming. Without `emit` this is
+    invoke_model.
+    """
+    if emit is None:
+        return await invoke_model(model, messages, usage, failures)
+    collected = None
+    try:
+        async for chunk in model.astream(
+            messages, config={"callbacks": [UsageCollector(usage, failures)]}
+        ):
+            text = chunk_text(chunk)
+            if text:
+                emit("delta", {"text": text})
+            collected = chunk if collected is None else collected + chunk
+    except ValueError as exc:
+        raise ModelServiceError("模型服务返回了错误或无法解析的响应，请检查模型权限后重试") from exc
+    return collected if collected is not None else AIMessage(content="")
 
 
 def incomplete_answer(exc: IncompleteModelResponse, evidence: "RunEvidence") -> str:
@@ -244,6 +293,8 @@ class RunEvidence:
     steps: list[Step] = field(default_factory=list)
     calls: int = 0
     warnings: list[str] = field(default_factory=list)
+    # Told about each step as it is recorded (the stream's `step` events).
+    on_step: Callable[[Step], None] | None = None
 
     def register(self, chunks: list[dict]) -> list[Source]:
         result = []
@@ -270,15 +321,16 @@ class RunEvidence:
         return result
 
     def record(self, name: str, label: str, detail: str, start: float, count: int) -> None:
-        self.steps.append(
-            Step(
-                name=name,
-                label=label,
-                detail=detail,
-                count=count,
-                duration_ms=max(0, int((time.perf_counter() - start) * 1000)),
-            )
+        step = Step(
+            name=name,
+            label=label,
+            detail=detail,
+            count=count,
+            duration_ms=max(0, int((time.perf_counter() - start) * 1000)),
         )
+        self.steps.append(step)
+        if self.on_step is not None:
+            self.on_step(step)
 
     def reserve_call(self, limit: int) -> bool:
         self.calls += 1
@@ -429,28 +481,28 @@ def finalize_citations(answer: str, evidence: RunEvidence) -> str:
     return answer
 
 
+@dataclass
+class Turn:
+    """What one request resolved before any retrieval or model call."""
+
+    start: float
+    embedding: EmbeddingChoice | None
+    visitor: VisitorKey | None
+    model_name: str
+    scope: list[str] | None
+
+
 class ChatEngine:
     def __init__(self, store: KnowledgeStore, retriever: Retriever, settings: Settings):
         self.store = store
         self.retriever = retriever
         self.settings = settings
 
-    async def answer(self, request: ChatRequest) -> ChatResponse:
-        # This local app never exports traces, even if a parent shell enables LangSmith.
-        with tracing_context(enabled=False):
-            failures: list[BaseException] = []
-            try:
-                return await self._answer(request, failures)
-            except Exception as exc:
-                visitor = request.visitor_key
-                if visitor is None or not any(exc is failure for failure in failures):
-                    raise
-                # Provider errors can quote the key back; keep only the failure class.
-                kind = visitor_failure_kind(exc)
-            # Raised outside the handler so the provider's exception is not even chained.
-            raise VisitorModelError(kind, visitor.provider)
+    async def prepare(self, request: ChatRequest) -> Turn:
+        """The checks that fail before any work starts (no model, bad selection or filter).
 
-    async def _answer(self, request: ChatRequest, failures: list[BaseException]) -> ChatResponse:
+        The stream endpoint runs this first, so these failures are plain HTTP errors.
+        """
         start = time.perf_counter()
         # Resolved once; every search of this request, in any mode, uses this embedder.
         embedding = resolve_embedding(self.settings, request.visitor_embedding, request.retrieval)
@@ -460,18 +512,50 @@ class ChatEngine:
             raise ModelNotConfigured(
                 f"服务器尚未配置回答模型（{self.settings.api_key_env}）；请切换到“本地检索”，或在服务器配置后重启"
             )
-
-        def chat_model() -> BaseChatModel:
-            if visitor is not None:
-                return build_visitor_model(self.settings, visitor)
-            return build_model(self.settings)
-
         model_name = self.settings.chat_model
         if visitor is not None:
             model_name = visitor.model or visitor_default_model(self.settings, visitor.provider)
         # Resolved once, like the embedder: every search, tool and context read of this
         # request, in any mode, is limited to this scope.
         scope = await asyncio.to_thread(resolve_scope, self.store, request)
+        return Turn(start, embedding, visitor, model_name, scope)
+
+    async def answer(
+        self, request: ChatRequest, emit: Emit | None = None, turn: Turn | None = None
+    ) -> ChatResponse:
+        """The one code path of both chat endpoints; `emit` receives progress as it happens
+        (the stream endpoint), and the returned response is the final answer either way."""
+        # This local app never exports traces, even if a parent shell enables LangSmith.
+        with tracing_context(enabled=False):
+            failures: list[BaseException] = []
+            try:
+                if turn is None:
+                    turn = await self.prepare(request)
+                return await self._answer(request, turn, failures, emit)
+            except Exception as exc:
+                visitor = request.visitor_key
+                if visitor is None or not any(exc is failure for failure in failures):
+                    raise
+                # Provider errors can quote the key back; keep only the failure class.
+                kind = visitor_failure_kind(exc)
+            # Raised outside the handler so the provider's exception is not even chained.
+            raise VisitorModelError(kind, visitor.provider)
+
+    async def _answer(
+        self, request: ChatRequest, turn: Turn, failures: list[BaseException], emit: Emit | None
+    ) -> ChatResponse:
+        # Without a listener the model is called exactly as before: one non-streamed request.
+        streaming = emit is not None
+        emit = emit or _ignore
+        start, embedding, visitor = turn.start, turn.embedding, turn.visitor
+        model_name, scope = turn.model_name, turn.scope
+        generates = request.mode in {"rag", "agent"}
+
+        def chat_model() -> BaseChatModel:
+            if visitor is not None:
+                return build_visitor_model(self.settings, visitor)
+            return build_model(self.settings)
+
         scope_documents = None if scope is None else len(scope)
         if scope is not None and not scope:
             # Nothing to search: no retrieval, no model call, and never the whole library.
@@ -578,11 +662,12 @@ class ChatEngine:
             )
             sources = evidence.register(chunks)
             evidence.record("search_knowledge", "检索知识库", query, retrieval_start, len(sources))
+            emit("sources", {"sources": [source.model_dump(mode="json") for source in sources]})
             if not sources:
                 answer = "当前知识库没有足够依据回答这个问题。可以换一种问法；如果缺少相关文档，需要先导入。"
             else:
                 try:
-                    response = await invoke_model(
+                    response = await stream_model(
                         model,
                         [
                             SystemMessage(content=RAG_SYSTEM_PROMPT),
@@ -594,12 +679,14 @@ class ChatEngine:
                         ],
                         usage,
                         failures,
+                        emit if streaming else None,
                     )
                     answer = text_content(response).strip()
                 except IncompleteModelResponse as exc:
                     answer = incomplete_answer(exc, evidence)
         else:
             model = chat_model()
+            evidence.on_step = lambda step: emit("step", step.model_dump(mode="json"))
             agent = create_agent(
                 model=model,
                 tools=make_tools(
@@ -614,13 +701,27 @@ class ChatEngine:
                 + f"\n你最多调用工具 {self.settings.max_tool_calls} 次。涉及知识库事实时先调用 search_knowledge，再按需补充阅读或改写查询；不要无休止重试。",
             )
             try:
-                result = await agent.ainvoke(
+                result = {"messages": []}
+                # "messages" carries the model's tokens as they are generated, "values" the
+                # graph state after each step; the last state is the agent's result.
+                async for kind, payload in agent.astream(
                     {"messages": conversation_messages(request)},
                     config={
                         "recursion_limit": self.settings.max_agent_steps,
                         "callbacks": [UsageCollector(usage, failures)],
                     },
-                )
+                    stream_mode=["messages", "values"] if streaming else ["values"],
+                ):
+                    if kind == "values":
+                        result = payload
+                        continue
+                    chunk, metadata = payload
+                    if metadata.get("langgraph_node") == "model" and isinstance(chunk, AIMessage):
+                        # Text a model writes before calling a tool is not the answer;
+                        # the page drops it when the step event arrives.
+                        text = chunk_text(chunk)
+                        if text:
+                            emit("delta", {"text": text})
                 new_messages = result["messages"][len(request.history) + 1 :]
                 final = next(
                     (
