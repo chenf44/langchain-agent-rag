@@ -1795,7 +1795,11 @@
       if (elapsed) elapsed.textContent = `已等待 ${Math.floor((Date.now() - requestState.started) / 1000)} 秒`;
     }, 1000);
     try {
-      let response = await postJSON('/api/chat', sent, { signal: controller.signal }, 180000);
+      // rag and agent answered by a server-side model stream their text; if the stream
+      // cannot even start, the same body goes once to the non-streaming endpoint.
+      const streamed = !useBrowserModel && (state.mode === 'rag' || state.mode === 'agent')
+        ? await streamChat(turn, sent, requestState, 180000) : null;
+      let response = streamed || await postJSON('/api/chat', sent, { signal: controller.signal }, 180000);
       if (!response || typeof response.answer !== 'string' || !Array.isArray(response.sources) || !Array.isArray(response.steps)) throw new Error('回答数据不完整，无法展示可信的结果。问题已保留，请重试。');
       if (useBrowserModel) {
         if (!Array.isArray(response.warnings)) response.warnings = [];
@@ -1823,6 +1827,115 @@
     }
   }
 
+  // POST /api/chat/stream, read as server-sent events. Resolves to the final response,
+  // throws the API's own error, or resolves to null when the stream failed before any
+  // event arrived, so the caller can fall back to /api/chat.
+  async function streamChat(turn, body, requestState, timeoutMs) {
+    if (typeof TextDecoder === 'undefined' || typeof ReadableStream === 'undefined') return null;
+    const controller = requestState.controller;
+    let timedOut = false;
+    const timer = window.setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    const stopped = () => {
+      if (timedOut) return new Error('等待服务器超时。服务仍可能在处理该请求；请确认服务与模型配置，再重试。');
+      const canceled = new Error('已停止生成。问题已保留，可以重试。');
+      canceled.name = 'AbortError';
+      return canceled;
+    };
+    let received = false;
+    let final = null;
+    let reader = null;
+    try {
+      let response;
+      try {
+        response = await fetch('/api/chat/stream', {
+          method: 'POST', body: JSON.stringify(body), credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        });
+      } catch (error) {
+        if (controller.signal.aborted) throw stopped();
+        return null;
+      }
+      if (!response.ok) {
+        // A normal API error (JSON with a detail) is the answer; anything else falls back.
+        let detail = '';
+        try { detail = text((await response.json())?.detail); }
+        catch (error) { if (controller.signal.aborted) throw stopped(); }
+        if (!detail) return null;
+        const error = new Error(detail);
+        error.status = response.status;
+        if (response.status === 401) showLogin('登录已过期，请重新登录。');
+        throw error;
+      }
+      if (!response.body?.getReader || !text(response.headers.get('content-type')).startsWith('text/event-stream')) return null;
+      reader = response.body.getReader();
+      requestState.stopGeneration = () => controller.abort();
+      turn.serverStream = true;
+      turn.streamText = '';
+      turn.streamSteps = [];
+      turn.streamSources = [];
+      renderTurn(turn);
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        let chunk;
+        try { chunk = await reader.read(); }
+        catch (error) {
+          if (controller.signal.aborted) throw stopped();
+          if (!received) return null;
+          throw new Error('回答流意外中断，没有收到完整回答。问题已保留，请重试。');
+        }
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let end;
+        while ((end = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          let name = '';
+          let data = '';
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event: ')) name = line.slice(7);
+            else if (line.startsWith('data: ')) data += line.slice(6);
+          }
+          if (!name) continue; // a keep-alive comment
+          let payload = null;
+          try { payload = JSON.parse(data); } catch (error) { payload = null; }
+          received = true;
+          if (name === 'final') final = payload;
+          else if (name === 'error') {
+            const error = new Error(text(payload?.detail) || '问答暂时失败，请稍后重试。');
+            error.status = Number(payload?.status) || 500;
+            throw error;
+          } else if (name === 'delta') {
+            turn.streamText += text(payload?.text);
+            const live = byId(`turn-${turn.id}-stream`);
+            if (live) live.textContent = turn.streamText;
+          } else if (name === 'step' && payload && typeof payload === 'object') {
+            // Text written before a tool call is not the answer; the answer follows the step.
+            turn.streamSteps.push(payload);
+            turn.streamText = '';
+            renderTurn(turn);
+          } else if (name === 'sources' && Array.isArray(payload?.sources)) {
+            turn.streamSources = payload.sources.filter(source => source && typeof source === 'object');
+            renderTurn(turn);
+          }
+        }
+      }
+      if (!final) {
+        if (!received) return null;
+        throw new Error('回答流意外结束，没有收到完整回答。问题已保留，请重试。');
+      }
+      return final;
+    } finally {
+      window.clearTimeout(timer);
+      requestState.stopGeneration = null;
+      turn.streamText = undefined;
+      turn.streamSteps = undefined;
+      turn.streamSources = undefined;
+      turn.serverStream = false;
+      if (reader && !final) reader.cancel().catch(() => {});
+    }
+  }
+
   function renderTurn(turn) {
     if (!turn.element) {
       turn.element = node('article', 'chat-turn');
@@ -1846,11 +1959,13 @@
     }
     element.append(question, header);
     if (turn.pending && turn.streamText !== undefined) {
-      // Tokens from the browser model: plain text while streaming, then the normal
-      // answer path (citation links, warnings, sources) once it is complete.
+      // Tokens from the browser model or the server's answer stream: plain text while
+      // streaming, then the normal answer path (citation links, warnings, sources) once
+      // it is complete.
       const pending = node('div', 'request-progress');
       const content = node('div');
-      content.append(node('strong', '', '浏览器模型正在生成…'), node('p', '', '在你的设备上运行，速度取决于显卡。小模型可能出错，请对照来源核对。'));
+      if (turn.serverStream) content.append(node('strong', '', '正在生成回答…'), node('p', '', '回答边生成边显示；完成后会核对引用编号并列出来源。'));
+      else content.append(node('strong', '', '浏览器模型正在生成…'), node('p', '', '在你的设备上运行，速度取决于显卡。小模型可能出错，请对照来源核对。'));
       const elapsed = node('span', 'request-time', `已等待 ${Math.floor((Date.now() - (state.inFlight?.started || Date.now())) / 1000)} 秒`);
       elapsed.id = `turn-${turn.id}-elapsed`;
       content.append(elapsed, button('停止生成', 'text-button', () => {
@@ -1861,6 +1976,20 @@
       live.id = `turn-${turn.id}-stream`;
       live.setAttribute('aria-hidden', 'true');
       element.append(pending, live);
+      if (turn.streamSteps?.length) element.append(createTrace(turn.streamSteps, turn.request.mode));
+      if (turn.streamSources?.length) {
+        const section = node('section', 'source-section');
+        section.setAttribute('aria-label', '本轮检索到的来源');
+        const sectionHead = node('div', 'source-section-head');
+        sectionHead.append(icon('book'), node('h3', '', '检索到的来源'), node('span', '', `${turn.streamSources.length} 个来源`));
+        const cards = turn.streamSources.map((source, index) => {
+          const card = createSourceCard(turn, source, index);
+          card.open = false;
+          return card;
+        });
+        section.append(sectionHead, ...cards);
+        element.append(section);
+      }
       return;
     }
     if (turn.pending) {

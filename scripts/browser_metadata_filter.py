@@ -33,6 +33,7 @@ from scripts.browser_answer_models import (
     open_config,
     open_with_stub,
     serve,
+    streamed,
     stub_calls,
 )
 
@@ -129,17 +130,16 @@ class ScriptedModel:
             "message": message,
             "finish_reason": "tool_calls" if calls else "stop",
         }
-        return httpx.Response(
-            200,
-            json={
-                "id": "chat_check",
-                "object": "chat.completion",
-                "created": 1,
-                "model": body["model"],
-                "choices": [choice],
-                "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
-            },
-        )
+        reply = {
+            "id": "chat_check",
+            "object": "chat.completion",
+            "created": 1,
+            "model": body["model"],
+            "choices": [choice],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
+        }
+        # The page's answer stream asks the provider for a streamed reply.
+        return streamed(reply, 0) if body.get("stream") else httpx.Response(200, json=reply)
 
     def install(self):
         client = httpx.AsyncClient(transport=httpx.MockTransport(self))

@@ -15,6 +15,7 @@ download is cut off at the first request.
 """
 
 import argparse
+import asyncio
 import json
 import re
 import socket
@@ -47,6 +48,8 @@ HOSTILE_ANSWER = (
 BROWSER_MODEL_ID = "Qwen2.5-1.5B-Instruct-q4f16_1-MLC"
 BROWSER_FALLBACK_ID = "Qwen2.5-1.5B-Instruct-q4f32_1-MLC"
 RUNTIME_PATH = "/static/vendor/web-llm/index.js"
+# The page asks rag and agent questions on the stream endpoint, with /api/chat as fallback.
+CHAT_PATHS = ("/api/chat", "/api/chat/stream")
 STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
@@ -110,6 +113,74 @@ document.addEventListener('securitypolicyviolation', event => {
 """
 
 
+def pieces(text: str, size: int = 12) -> list[str]:
+    return [text[index : index + size] for index in range(0, len(text), size)] or [""]
+
+
+def chat_completion_events(reply: dict) -> list[dict]:
+    """A chat.completion reply as the chunks a streaming chat-completions API sends."""
+    choice = reply["choices"][0]
+    message = choice["message"]
+    base = {key: reply[key] for key in ("id", "created", "model")}
+    base["object"] = "chat.completion.chunk"
+    events = [
+        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": piece}}]}
+        for piece in pieces(message.get("content") or "")
+    ]
+    if message.get("tool_calls"):
+        calls = [{**call, "index": index} for index, call in enumerate(message["tool_calls"])]
+        events.append({**base, "choices": [{"index": 0, "delta": {"tool_calls": calls}}]})
+    finish = {"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}
+    events.append({**base, "choices": [finish], "usage": reply["usage"]})
+    return events
+
+
+def responses_events(reply: dict) -> list[dict]:
+    """A Responses API reply (one text message) as the events its stream sends."""
+    message = reply["output"][0]
+    text = message["content"][0]["text"]
+    where = {"item_id": message["id"], "output_index": 0, "content_index": 0}
+    started = {**reply, "status": "in_progress", "output": [], "usage": None}
+    events = [
+        {"type": "response.created", "response": started},
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {**message, "status": "in_progress", "content": []},
+        },
+        {
+            "type": "response.content_part.added",
+            **where,
+            "part": {"type": "output_text", "text": "", "annotations": []},
+        },
+        *(
+            {"type": "response.output_text.delta", **where, "delta": piece, "logprobs": []}
+            for piece in pieces(text)
+        ),
+        {"type": "response.output_text.done", **where, "text": text, "logprobs": []},
+        {"type": "response.content_part.done", **where, "part": message["content"][0]},
+        {"type": "response.output_item.done", "output_index": 0, "item": message},
+        {"type": "response.completed", "response": reply},
+    ]
+    return [{**event, "sequence_number": number} for number, event in enumerate(events)]
+
+
+def streamed(reply: dict, delay: float) -> httpx.Response:
+    """The same reply as server-sent events, each `delay` seconds after the last."""
+    if reply.get("object") == "response":
+        lines = [f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in responses_events(reply)]
+    else:
+        lines = [f"data: {json.dumps(e)}\n\n" for e in chat_completion_events(reply)]
+        lines.append("data: [DONE]\n\n")
+
+    async def body():
+        for line in lines:
+            await asyncio.sleep(delay)
+            yield line.encode()
+
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body())
+
+
 class FakeProviders:
     """Stands in for api.openai.com and api.deepseek.com inside the server process."""
 
@@ -117,6 +188,14 @@ class FakeProviders:
         self.keys: list[str] = []
         self.hosts: list[str] = []
         self.status = 200
+        self.delay = 0.02  # between streamed pieces
+        self.streams = 0  # requests that asked for a streamed reply
+
+    def reply(self, request: httpx.Request, body: dict) -> httpx.Response:
+        if json.loads(request.content).get("stream"):
+            self.streams += 1
+            return streamed(body, self.delay)
+        return httpx.Response(200, json=body)
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         self.keys.append(request.headers["authorization"].removeprefix("Bearer "))
@@ -157,7 +236,7 @@ class FakeProviders:
                     "output_tokens_details": {"reasoning_tokens": 0},
                 },
             }
-            return httpx.Response(200, json=body)
+            return self.reply(request, body)
         choice = {
             "index": 0,
             "message": {"role": "assistant", "content": HOSTILE_ANSWER},
@@ -171,7 +250,7 @@ class FakeProviders:
             "choices": [choice],
             "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
         }
-        return httpx.Response(200, json=body)
+        return self.reply(request, body)
 
     def install(self):
         client = httpx.AsyncClient(transport=httpx.MockTransport(self))
@@ -242,14 +321,14 @@ class Watch:
         return [
             request.post_data_json
             for request in self.requests
-            if request.url.endswith("/api/chat") and request.method == "POST"
+            if request.url.endswith(CHAT_PATHS) and request.method == "POST"
         ]
 
     def assert_key_only_in_chat_bodies(self, key):
         for request in self.requests:
             assert key not in request.url, request.url
             assert key not in json.dumps(request.headers), request.url
-            if not (request.url.endswith("/api/chat") and request.method == "POST"):
+            if not (request.url.endswith(CHAT_PATHS) and request.method == "POST"):
                 assert key not in (request.post_data or ""), request.url
 
     def assert_clean(self, allowed_statuses=()):
@@ -495,6 +574,58 @@ def check_team_instance(browser, url, providers):
     assert providers.keys[-1] == SERVER_KEY
     assert SERVER_KEY not in page.evaluate("document.documentElement.outerHTML")
 
+    # The answer appears as plain text while the model generates it, with the sources
+    # found so far, and is then rendered as usual (citation links, warnings, sources).
+    def stream_requests():
+        return [r for r in watch.requests if r.url.endswith("/api/chat/stream")]
+
+    def plain_requests():
+        return [r for r in watch.requests if r.url.endswith("/api/chat")]
+
+    providers.delay = 0.25
+    streamed_before, plain_before = len(stream_requests()), len(plain_requests())
+    page.locator("#question").fill("RAG 的回答会逐步出现吗？")
+    page.locator("#send-button").click()
+    turn = page.locator(".chat-turn").last
+    live = turn.locator(".answer-text.is-streaming")
+    expect(live).to_contain_text("RAG 先检索")
+    partial = live.text_content()
+    assert 0 < len(partial) < len(HOSTILE_ANSWER), partial
+    expect(turn.locator(".turn-meta")).to_have_count(0)
+    expect(turn.locator(".source-section h3")).to_have_text("检索到的来源")
+    expect(turn.locator(".turn-meta")).to_be_visible(timeout=20000)
+    expect(turn.locator(".answer-text.is-streaming")).to_have_count(0)
+    expect(turn.locator(".answer-text")).to_contain_text("<script>")
+    expect(turn.locator(".citation-link").first).to_have_text("S1")
+    assert not page.evaluate("Boolean(window.__injected)")
+    assert len(stream_requests()) == streamed_before + 1
+    assert len(plain_requests()) == plain_before
+
+    # The stop control ends the stream and keeps the question.
+    page.locator("#question").fill("这次在生成时停止")
+    page.locator("#send-button").click()
+    turn = page.locator(".chat-turn").last
+    expect(turn.locator(".answer-text.is-streaming")).to_contain_text("RAG")
+    turn.get_by_role("button", name="停止生成").click()
+    expect(turn.locator(".request-error h3")).to_contain_text("已停止")
+    expect(page.locator("#question")).to_have_value("这次在生成时停止")
+    providers.delay = 0.02
+
+    # When the stream endpoint fails before any event, the page asks /api/chat once.
+    def broken(route):
+        route.fulfill(status=502, content_type="text/html", body="<html>bad gateway</html>")
+
+    page.route("**/api/chat/stream", broken)
+    plain_before = len(plain_requests())
+    page.locator("#question").fill("流式接口不可用时会改用普通接口吗？")
+    page.locator("#send-button").click()
+    turn = page.locator(".chat-turn").last
+    expect(turn.locator(".turn-meta")).to_be_visible(timeout=20000)
+    expect(turn.locator(".answer-text")).to_contain_text("RAG 先检索再回答")
+    expect(page.locator("#composer-error")).to_be_hidden()
+    assert len(plain_requests()) == plain_before + 1
+    page.unroute("**/api/chat/stream")
+
     # A deliberate choice survives a status refresh; it is never switched back silently.
     page.locator("#answer-model").select_option("visitor")
     page.locator("#visitor-api-key").fill(VISITOR_KEY)
@@ -524,7 +655,7 @@ def check_team_instance(browser, url, providers):
     expect(page.locator("#login-screen")).to_be_visible()
     assert stored(page) is None
     watch.assert_key_only_in_chat_bodies(VISITOR_KEY)
-    watch.assert_clean(allowed_statuses=[401])
+    watch.assert_clean(allowed_statuses=[401, 502])
     page.close()
 
 
@@ -861,6 +992,8 @@ def main():
                     "remember-on-off",
                     "provider-switch-clears-key",
                     "answer-rendered-as-text",
+                    "answer-streams-before-final-render",
+                    "stream-stop-and-fallback-to-chat",
                     "fixed-provider-error",
                     "switch-off",
                     "sign-out-forgets-key",

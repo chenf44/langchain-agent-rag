@@ -138,7 +138,7 @@ Returns `{ "document": <document>, "chunks": [...] }`, where each chunk has `id`
 }
 ```
 
-`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`; the last two need the server's embedder or a `visitor_embedding`. `document_ids: []` means all documents; a non-empty list restricts the turn to those documents, and an id that does not exist returns 400. `metadata_filter` is optional and narrows that scope further (see [Metadata filter](#metadata-filter-metadata_filter-optional)). `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming.
+`mode` is `agent`, `rag`, `search`, or `retrieve`. Search is genuinely offline BM25 by default and **does not pretend to be LLM output or Agent execution**. `rag`/`agent` require either a configured server-side key for the selected OpenAI/DeepSeek provider or a `visitor_key`; with neither they return 503 with a helpful detail. `retrieval` is `bm25`, `vector`, or `hybrid`; the last two need the server's embedder or a `visitor_embedding`. `document_ids: []` means all documents; a non-empty list restricts the turn to those documents, and an id that does not exist returns 400. `metadata_filter` is optional and narrows that scope further (see [Metadata filter](#metadata-filter-metadata_filter-optional)). `top_k`: 1–8. `history` optional, max 12 items; frontend only sends user/assistant messages (no fake tool calls). `tools` controls the Agent tool allowlist; search_knowledge is mandatory. Browser should give user a clear request-in-progress state and preserve their input on failure. Requests may take 1–2 minutes. No fake typewriter streaming: text appears early only through the real token stream of [POST /api/chat/stream](#post-apichatstream).
 
 Response:
 
@@ -263,6 +263,24 @@ Response: the usual shape with `mode: "retrieve"`, `model: null`, `usage: {}`, e
 ```
 
 The prompt is plain text and is cut to an estimated 3200 tokens (the server has no tokenizer for the model, so the estimate is deliberately high: 1.2 per non-ASCII character, 0.35 per ASCII letter or space, 1 per other ASCII character), leaving room for `max_tokens` inside the 4096-token window. Passages enter in rank order; the first one that does not fit is truncated if a useful part fits, and the rest are left out. `sources` still lists every retrieved passage in full; `included_sources` says which ones the model saw, and a warning explains any omission. The browser passes `messages`, `max_tokens` and `temperature` to the runtime, then applies the citation check itself: an `[Sx]` outside `included_sources` becomes `unverified_marker` plus `unknown_citation_warning`, and an answer citing nothing gets `uncited_warning`. With no evidence, `browser_prompt` is `null` and `answer` is the same fixed text `rag` returns, so nothing is generated. Other modes always return `browser_prompt: null`.
+
+## POST /api/chat/stream
+
+The same turn as POST /api/chat, delivered as server-sent events while it is generated. Same request body, same route guards (sign-in, `ALLOW_VISITOR_KEYS`, `ALLOW_VISITOR_EMBEDDINGS`, `ALLOW_BROWSER_MODEL`, the chat semaphore, `REQUEST_TIMEOUT`, document scope, `metadata_filter`, validation) and the same code path in the engine; POST /api/chat is unchanged. The page uses this endpoint for `rag` and `agent` answered by the server model or a visitor key, and the browser model keeps using POST /api/chat with `mode: "retrieve"`.
+
+Failures found before any work starts are plain JSON errors exactly as from POST /api/chat: 401, 403 (including a refused `visitor_embedding`), 422, 429 (no free slot), 400 (unknown document id, a retrieval mode without an embedder) and 503 (no server model). Otherwise the response is `200` with `Content-Type: text/event-stream`, `Cache-Control: no-store` and `X-Accel-Buffering: no`. Each event is `event: <name>` plus one `data:` line of JSON, followed by a blank line:
+
+| Event | When | `data` |
+|---|---|---|
+| `sources` | `rag`, once, right after retrieval (before any text) | `{"sources": [Source, ...]}` as in the final response, all `cited: false` |
+| `step` | `agent`, once per tool call as it completes | one entry of the final `steps` list |
+| `delta` | as the model writes answer text | `{"text": "..."}`; text blocks only, never reasoning or tool arguments |
+| `final` | the turn finished | exactly the JSON POST /api/chat returns (citations checked, warnings, usage) |
+| `error` | the turn failed after streaming began | `{"status": <the status POST /api/chat would use>, "detail": "<the same fixed message>"}` |
+
+The stream ends after `final` or `error`; exactly one of them is sent. `final` replaces everything shown so far: deltas are the raw model text, so an unknown `[S999]` is only marked `[来源未验证]` in `final`, and an incomplete or refused answer shows its partial text as deltas and then the fixed explanation in `final`. In `agent` mode a model may write a sentence before it calls a tool; that text is streamed too but is not part of the answer, so a client clears its draft on each `step` (the deltas after the last `step` are the answer). `search` and `retrieve`, and a turn whose scope is empty, send only `final`. While nothing else is sent, a comment line `: keep-alive` follows every 15 seconds. A visitor's key, the server's keys and provider error text never appear in the stream. When the client disconnects, the model call is cancelled and the chat slot is released; `REQUEST_TIMEOUT` covers the whole stream and then sends `error` with 504.
+
+Without a listener the engine makes the same single non-streamed model request as before; with this endpoint the model is called in streaming mode (`astream` for `rag`, the LangGraph agent's message stream for `agent`). Only scripted fakes are tested here; the streaming behaviour of the real OpenAI, DeepSeek and Claude endpoints has not been verified against those services.
 
 ## Content-Security-Policy
 
